@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import time
 import shutil
@@ -9,7 +10,13 @@ import requests
 from datetime import datetime, timedelta, timezone
 import telebot
 from telebot import apihelper
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeChat,
+)
 from dotenv import load_dotenv
 import yt_dlp
 
@@ -25,6 +32,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 COOKIES_FILE = "cookies.txt"
 TOKEN_FILE = "token.json"
 CONFIG_FILE = "bot_config.json"
+RESTART_FLAG = ".restart_flag"
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.force-ssl",
@@ -92,6 +100,33 @@ def save_config(cfg):
 bot_config = load_config()
 
 
+def setup_bot_commands():
+    """Memisahkan daftar command di tombol Menu (≡) antara User biasa dan Admin."""
+    try:
+        user_cmds = [
+            BotCommand("start", "Mulai bot & lihat panduan"),
+        ]
+        bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+
+        admin_cmds = [
+            BotCommand("start", "Mulai bot & lihat panduan"),
+            BotCommand("status", "Cek memori Redfinger & antrean"),
+            BotCommand("jadwal", "Lihat daftar video terjadwal YouTube"),
+            BotCommand("setdeskripsi", "Atur template deskripsi YouTube"),
+            BotCommand("listuser", "Lihat daftar teman yang diizinkan"),
+            BotCommand("tambahuser", "Tambah akses teman lewat ID"),
+            BotCommand("hapususer", "Cabut akses teman"),
+            BotCommand("update_bot", "Tarik update GitHub & restart bot"),
+            BotCommand("update_ytdlp", "Perbarui yt-dlp dari Telegram"),
+            BotCommand("restart", "Mulai ulang bot"),
+            BotCommand("bersihkan", "Hapus folder sisa download"),
+            BotCommand("batal", "Batalkan input jadwal / edit judul"),
+        ]
+        bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
+    except Exception as e:
+        print(f"⚠️ Gagal mengatur menu command: {e}")
+
+
 def is_admin_id(user_id):
     return user_id == ADMIN_ID
 
@@ -107,6 +142,19 @@ def safe_delete(chat_id, message_id):
         bot.delete_message(chat_id, message_id)
     except Exception:
         pass
+
+
+def trigger_self_restart(reason="Bot berhasil dimulai ulang dan aktif kembali!"):
+    """Menandai update terakhir agar tidak looping, lalu me-restart proses Python."""
+    try:
+        with open(RESTART_FLAG, "w", encoding="utf-8") as f:
+            f.write(reason)
+        if getattr(bot, "last_update_id", 0):
+            bot.get_updates(offset=bot.last_update_id + 1, timeout=1)
+    except Exception:
+        pass
+    time.sleep(1)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 def format_size(bytes_size):
@@ -564,7 +612,7 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
             else:
                 thumb_note = "ℹ️ Thumbnail tidak tersedia"
 
-            # Opsi 1: Hapus kartu proses lama, kirim 1 laporan akhir bersih + bunyi notifikasi
+            # Hapus kartu proses lama, kirim 1 laporan akhir bersih + bunyi notifikasi
             mode_info = f"📅 Jadwal: `{jadwal_label} {TZ_LABEL}`" if jadwal_label else f"👁️ Status: `{privacy_status.upper()}`"
             final_caption = (
                 f"🎬 *{escape_md(yt_title)}*\n\n"
@@ -617,10 +665,12 @@ def cmd_start(message):
             "• Kirim file `cookies.txt` kapan saja untuk memperbarui sesi unduhan.\n\n"
             "*Perintah Admin:*\n"
             "• `/status` — Cek penyimpanan, antrean & info bot\n"
+            "• `/jadwal` — Lihat daftar video terjadwal di YouTube\n"
             "• `/setdeskripsi` — Atur template deskripsi YouTube\n"
-            "• `/listuser` — Lihat daftar teman yang diizinkan\n"
-            "• `/tambahuser <ID>` | `/hapususer <ID>`\n"
-            "• `/update_ytdlp` — Perbarui yt-dlp tanpa buka Termux\n"
+            "• `/listuser` | `/tambahuser <ID>` | `/hapususer <ID>`\n"
+            "• `/update_bot` — Tarik kode terbaru GitHub & auto-restart\n"
+            "• `/update_ytdlp` — Perbarui yt-dlp dari Telegram\n"
+            "• `/restart` — Mulai ulang bot\n"
             "• `/bersihkan` — Hapus folder sementara | `/batal`\n\n"
             f"🍪 Cookies: {status_cookie} | 📺 YouTube API: {status_yt}"
         )
@@ -684,6 +734,157 @@ def cmd_status(message):
         f"🏷️ Kategori Bawaan: `{cat_name}`"
     )
     bot.reply_to(message, teks, parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["jadwal"])
+def cmd_jadwal(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    status_msg = bot.reply_to(message, "📅 Mengambil daftar video terjadwal dari YouTube...")
+
+    def fetcher():
+        try:
+            youtube = get_youtube_service()
+            ch_res = youtube.channels().list(part="contentDetails", mine=True).execute()
+            items = ch_res.get("items", [])
+            if not items:
+                bot.edit_message_text("⚠️ Channel YouTube tidak ditemukan.", message.chat.id, status_msg.message_id)
+                return
+
+            uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+            pl_res = youtube.playlistItems().list(
+                part="contentDetails",
+                playlistId=uploads_id,
+                maxResults=30,
+            ).execute()
+
+            video_ids = [it["contentDetails"]["videoId"] for it in pl_res.get("items", [])]
+            if not video_ids:
+                bot.edit_message_text("📅 Belum ada video di channel Anda.", message.chat.id, status_msg.message_id)
+                return
+
+            vid_res = youtube.videos().list(
+                part="snippet,status",
+                id=",".join(video_ids),
+            ).execute()
+
+            tz = timezone(timedelta(hours=TZ_OFFSET))
+            now_utc = datetime.now(timezone.utc)
+            scheduled = []
+
+            for v in vid_res.get("items", []):
+                pub_at = v.get("status", {}).get("publishAt")
+                if not pub_at:
+                    continue
+                dt_utc = datetime.fromisoformat(pub_at.replace("Z", "+00:00"))
+                if dt_utc > now_utc:
+                    dt_local = dt_utc.astimezone(tz)
+                    scheduled.append((dt_local, v["snippet"]["title"], v["id"]))
+
+            if not scheduled:
+                bot.edit_message_text(
+                    "📅 Tidak ada video yang sedang terjadwal tayang di channel Anda.",
+                    message.chat.id,
+                    status_msg.message_id,
+                )
+                return
+
+            scheduled.sort(key=lambda x: x[0])
+            lines = [f"📅 *Daftar Video Terjadwal ({len(scheduled)} video):*\n"]
+            for idx, (dt_local, vtitle, vid) in enumerate(scheduled, 1):
+                tgl_str = dt_local.strftime("%d-%m-%Y %H:%M")
+                lines.append(
+                    f"{idx}. *{escape_md(vtitle[:60])}*\n"
+                    f"   🕒 `{tgl_str} {TZ_LABEL}` | [Buka](https://youtu.be/{vid})"
+                )
+
+            bot.edit_message_text(
+                "\n".join(lines),
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Gagal mengambil jadwal:\n`{escape_md(str(e)[:300])}`",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode="Markdown",
+            )
+
+    threading.Thread(target=fetcher, daemon=True).start()
+
+
+@bot.message_handler(commands=["update_bot"])
+def cmd_update_bot(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    force = "paksa" in message.text.lower()
+    if active_tasks > 0 and not force:
+        bot.reply_to(
+            message,
+            f"⚠️ Masih ada `{active_tasks}` proses download/upload aktif.\n"
+            f"Tunggu selesai, atau ketik `/update_bot paksa` untuk tetap memperbarui.",
+            parse_mode="Markdown",
+        )
+        return
+
+    status_msg = bot.reply_to(message, "⏳ Menarik kode terbaru dari GitHub...")
+
+    def updater():
+        try:
+            r1 = subprocess.run(["git", "fetch", "origin"], capture_output=True, text=True, timeout=60)
+            if r1.returncode != 0:
+                raise RuntimeError(r1.stderr or r1.stdout or "git fetch gagal")
+
+            r2 = subprocess.run(["git", "reset", "--hard", "origin/main"], capture_output=True, text=True, timeout=60)
+            if r2.returncode != 0:
+                raise RuntimeError(r2.stderr or r2.stdout or "git reset gagal")
+
+            r3 = subprocess.run(["git", "log", "-1", "--pretty=format:%h - %s"], capture_output=True, text=True, timeout=15)
+            commit_info = r3.stdout.strip() or "Versi terbaru"
+
+            bot.edit_message_text(
+                f"✅ *Kode diperbarui dari GitHub!*\n"
+                f"🔖 Commit: `{escape_md(commit_info)}`\n\n"
+                f"🔄 Memulai ulang bot sekarang...",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode="Markdown",
+            )
+            trigger_self_restart(f"✅ Bot berhasil diperbarui (`{commit_info}`) dan aktif kembali!")
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Gagal update dari GitHub:\n`{escape_md(str(e)[:300])}`",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode="Markdown",
+            )
+
+    threading.Thread(target=updater, daemon=True).start()
+
+
+@bot.message_handler(commands=["restart"])
+def cmd_restart(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    force = "paksa" in message.text.lower()
+    if active_tasks > 0 and not force:
+        bot.reply_to(
+            message,
+            f"⚠️ Masih ada `{active_tasks}` proses aktif.\n"
+            f"Tunggu selesai, atau ketik `/restart paksa` untuk tetap restart.",
+            parse_mode="Markdown",
+        )
+        return
+
+    bot.reply_to(message, "🔄 Memulai ulang bot, mohon tunggu beberapa detik...")
+    threading.Thread(
+        target=trigger_self_restart,
+        args=("✅ Bot berhasil dimulai ulang dan aktif kembali!",),
+        daemon=True,
+    ).start()
 
 
 @bot.message_handler(commands=["listuser"])
@@ -788,7 +989,7 @@ def cmd_update_ytdlp(message):
             if res.returncode == 0:
                 bot.edit_message_text(
                     f"✅ *Pembaruan yt-dlp selesai!*\n\n`{escape_md(last_lines[:600])}`\n\n"
-                    f"ℹ️ Jika versi baru belum terasa efeknya, restart `bot_yt.py` di Termux.",
+                    f"💡 Ketik `/restart` agar versi terbaru langsung aktif.",
                     message.chat.id,
                     status_msg.message_id,
                     parse_mode="Markdown",
@@ -1046,7 +1247,6 @@ def handle_callback(call):
     bot_msg_id = call.message.message_id
     is_photo = call.message.content_type == "photo"
 
-    # Persetujuan Teman 1 Klik (Khusus Admin)
     if action in ("acc_user", "rej_user"):
         if not is_admin_id(uid):
             return
@@ -1091,7 +1291,6 @@ def handle_callback(call):
     title = session["title"]
     is_admin = is_admin_id(uid)
 
-    # Aksi Khusus Admin (Upload & Pengaturan Upload)
     admin_actions = {"menu_main", "menu_up", "up_now", "up_sched", "edit_title", "toggle_desc", "cycle_cat"}
     if action in admin_actions and not is_admin:
         bot.answer_callback_query(call.id, "⛔ Fitur ini khusus Admin.")
@@ -1301,6 +1500,19 @@ def handle_callback(call):
     else:
         run_in_queue(update_status, download_job)
 
+
+# ==================== STARTUP ====================
+
+setup_bot_commands()
+
+if os.path.exists(RESTART_FLAG):
+    try:
+        with open(RESTART_FLAG, "r", encoding="utf-8") as f:
+            msg = f.read().strip() or "✅ Bot aktif kembali!"
+        os.remove(RESTART_FLAG)
+        bot.send_message(ADMIN_ID, msg, parse_mode="Markdown")
+    except Exception:
+        pass
 
 print("🚀 Bot YouTube Downloader & Auto-Uploader aktif...")
 bot.infinity_polling(timeout=60, long_polling_timeout=60)
