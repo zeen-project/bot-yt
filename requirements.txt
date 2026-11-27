@@ -2,3 +2,6 @@ pyTelegramBotAPI
 yt-dlp
 requests
 python-dotenv
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
