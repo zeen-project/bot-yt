@@ -55,9 +55,9 @@ sleep 5
 # 2. Jalankan Bot Utama (YouTube Downloader & Auto-Uploader)
 tmux new-session -d -s ytbot "cd \$HOME/bot-yt && while true; do python bot_yt.py; echo 'Bot berhenti, restart 3 detik...'; sleep 3; done"
 
-# 3. Jalankan Bot Monitoring (jika file test.py tersedia)
-if [ -f "/storage/emulated/0/test.py" ]; then
-    tmux new-session -d -s monitor "cd /storage/emulated/0 && python test.py"
+# 3. Jalankan Bot Monitoring (jika file ~/monitor-cip/monitor.py tersedia)
+if [ -f "\$HOME/monitor-cip/monitor.py" ]; then
+    tmux new-session -d -s monitor "cd \$HOME/monitor-cip && while true; do python monitor.py; echo 'Monitor berhenti, restart 3 detik...'; sleep 3; done"
 fi
 EOF
 
