@@ -116,4 +116,5 @@ def handle_youtube_link(message):
             info = ydl.extract_info(url, download=False)
 
         title = info.get("title", "Video YouTube")
-        thumb_url = info.get("thumbnail",
+     thumb_url = info.get("thumbnail", "")
+     formats = info.get("formats", [])
