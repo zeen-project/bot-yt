@@ -53,7 +53,7 @@ tmux new-session -d -s server "cd \$HOME && $API_BIN --api-id=$TG_API_ID --api-h
 sleep 5
 
 # 2. Jalankan Bot Utama (YouTube Downloader & Auto-Uploader)
-tmux new-session -d -s ytbot "cd \$HOME/bot-yt && python bot_yt.py"
+tmux new-session -d -s ytbot "cd \$HOME/bot-yt && while true; do python bot_yt.py; echo 'Bot berhenti, restart 3 detik...'; sleep 3; done"
 
 # 3. Jalankan Bot Monitoring (jika file test.py tersedia)
 if [ -f "/storage/emulated/0/test.py" ]; then

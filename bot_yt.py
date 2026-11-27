@@ -866,7 +866,24 @@ def cmd_update_ytdlp(message):
     threading.Thread(target=updater, daemon=True).start()
 
 
-@bot.message_handler(commands=["update_bot"])
+@bot.message_handler(commands=['update_bot'])
+def handle_update_bot(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    msg = bot.reply_to(message, "⏳ Menarik pembaruan terbaru dari GitHub...")
+    try:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        res = subprocess.run("git fetch origin && git reset --hard origin/main", shell=True, cwd=base_dir, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            err_text = (res.stderr or res.stdout or "Error tidak diketahui")[-1000:]
+            bot.edit_message_text(f"❌ Gagal update dari GitHub:\n{err_text}", message.chat.id, msg.message_id)
+            return
+        bot.edit_message_text("✅ Update berhasil! Bot sedang restart (tunggu ~5 detik)...", message.chat.id, msg.message_id)
+        bot.stop_polling()
+        time.sleep(1)
+        os._exit(0)
+    except Exception as e:
+        bot.edit_message_text(f"❌ Error saat update_bot: {e}", message.chat.id, msg.message_id)
 def cmd_update_bot(message):
     if not is_admin_id(message.from_user.id):
         return
