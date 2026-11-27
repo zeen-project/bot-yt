@@ -9,3 +9,8 @@ dl_*/
 __pycache__/
 *.pyc
 *.tmp
+
+client_secret.json
+token.json
+bot_config.json
+*.bak
