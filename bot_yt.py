@@ -2,6 +2,7 @@ import os
 import re
 import time
 import shutil
+import threading
 import requests
 from datetime import datetime, timedelta, timezone
 import telebot
@@ -49,11 +50,32 @@ def is_admin(message):
 
 def format_size(bytes_size):
     if not bytes_size:
-        return "~MB"
+        return "0 MB"
     mb = bytes_size / (1024 * 1024)
     if mb >= 1024:
         return f"{mb / 1024:.2f} GB"
     return f"{mb:.1f} MB"
+
+
+def format_speed(bytes_per_sec):
+    if not bytes_per_sec or bytes_per_sec <= 0:
+        return "- MB/s"
+    mb = bytes_per_sec / (1024 * 1024)
+    if mb >= 1:
+        return f"{mb:.2f} MB/s"
+    kb = bytes_per_sec / 1024
+    return f"{kb:.0f} KB/s"
+
+
+def format_eta(seconds):
+    if seconds is None or seconds < 0:
+        return "--:--"
+    seconds = int(seconds)
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
 
 
 def clean_filename(name):
@@ -114,7 +136,6 @@ def sanitize_yt_metadata(info):
         t = str(tag).replace("<", "").replace(">", "").strip()
         if not t:
             continue
-        # Batas total karakter tag YouTube API adalah 500 karakter
         if total_len + len(t) + 3 > 460:
             break
         clean_tags.append(t)
@@ -138,7 +159,7 @@ def build_download_markup(session, msg_id):
     sorted_res = sorted(res_map.keys())
     row_btns = []
     for h in sorted_res:
-        est = format_size(res_map[h])
+        est = format_size(res_map[h]) if res_map[h] else "~MB"
         btn = InlineKeyboardButton(f"🎬 {h}p ({est})", callback_data=f"vid|{h}|{msg_id}")
         row_btns.append(btn)
         if len(row_btns) == 2:
@@ -202,25 +223,59 @@ def edit_bot_message(chat_id, bot_msg_id, is_photo, title, status_text, markup=N
 
 
 def make_progress_hook(update_fn, label="📥 Mengunduh"):
-    state = {"last": 0}
+    spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    state = {"last": 0, "idx": 0}
 
     def hook(d):
         now = time.time()
         if d["status"] == "downloading":
-            if now - state["last"] < 3:
+            if now - state["last"] < 2.5:
                 return
             state["last"] = now
+            spin = spinners[state["idx"] % len(spinners)]
+            state["idx"] += 1
+
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes", 0)
             pct = (downloaded / total * 100) if total else 0
-            speed = strip_ansi(d.get("_speed_str", "-")).strip()
-            eta = strip_ansi(d.get("_eta_str", "-")).strip()
+            speed_str = format_speed(d.get("speed"))
+            eta_str = format_eta(d.get("eta"))
             bar = make_bar(pct)
-            update_fn(f"{label}...\n`[{bar}] {pct:.1f}%`\n⚡ {speed} | ⏱ ETA: {eta}")
+
+            size_line = f"📦 {format_size(downloaded)} / {format_size(total)}" if total else f"📦 {format_size(downloaded)}"
+            update_fn(
+                f"{label}... {spin}\n"
+                f"`[{bar}] {pct:.1f}%`\n"
+                f"{size_line}\n"
+                f"⚡ {speed_str} | ⏱ Sisa: {eta_str}"
+            )
         elif d["status"] == "finished":
-            update_fn("⚙️ Unduhan selesai, memproses dengan FFmpeg...")
+            update_fn("⚙️ Unduhan selesai, memproses & menggabungkan file (FFmpeg)...")
 
     return hook
+
+
+def start_telegram_upload_animation(chat_id, update_fn, label, action="upload_video"):
+    stop_event = threading.Event()
+    frames = ["▓░░░░░", "░▓░░░░", "░░▓░░░", "░░░▓░░", "░░░░▓░", "░░░░░▓"]
+    start_time = time.time()
+
+    def worker():
+        idx = 0
+        while not stop_event.is_set():
+            elapsed = format_eta(time.time() - start_time)
+            bar = frames[idx % len(frames)]
+            idx += 1
+            try:
+                bot.send_chat_action(chat_id, action)
+            except Exception:
+                pass
+            update_fn(f"{label}\n`[{bar}] Mengirim ke Telegram...`\n⏱ Waktu berjalan: {elapsed}")
+            stop_event.wait(3)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    return stop_event, t
 
 
 def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status="private", publish_at_iso=None, jadwal_label=None):
@@ -242,7 +297,7 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
 
     try:
         # 1. Unduh video kualitas terbaik (MP4)
-        update_status("📥 Mengunduh video kualitas terbaik untuk diunggah ke YouTube...")
+        update_status("📥 Menyiapkan unduhan video sumber...")
         ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
         ydl_opts.update({
             "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
@@ -257,7 +312,8 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
         if not video_files:
             raise FileNotFoundError("File video hasil unduhan tidak ditemukan.")
         video_path = os.path.join(work_dir, video_files[0])
-        size_str = format_size(os.path.getsize(video_path))
+        total_size = os.path.getsize(video_path)
+        size_str = format_size(total_size)
 
         # 2. Unduh thumbnail HD
         thumb_path = None
@@ -295,21 +351,42 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
             "status": status_body,
         }
 
-        media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=5 * 1024 * 1024, resumable=True)
+        # Chunk 2 MB agar progress bar & ETA update lebih halus
+        media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=2 * 1024 * 1024, resumable=True)
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
-        # 4. Proses upload bertahap dengan persentase
+        # 4. Proses upload bertahap dengan persentase, kecepatan & estimasi (ETA)
+        spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         response = None
+        start_up = time.time()
         last_up = 0
+        spin_idx = 0
+
+        update_status(f"📤 Memulai unggahan ke YouTube...\n`[░░░░░░░░░░] 0.0%`\n📦 0 MB / {size_str}")
+
         while response is None:
             status, response = request.next_chunk()
             if status:
                 now = time.time()
-                if now - last_up >= 3:
+                if now - last_up >= 2.5:
                     last_up = now
+                    spin = spinners[spin_idx % len(spinners)]
+                    spin_idx += 1
+
+                    uploaded = status.resumable_progress
                     pct = status.progress() * 100
+                    elapsed = max(now - start_up, 0.1)
+                    speed_bps = uploaded / elapsed
+                    remaining = max(total_size - uploaded, 0)
+                    eta_sec = (remaining / speed_bps) if speed_bps > 0 else None
                     bar = make_bar(pct)
-                    update_status(f"📤 Mengunggah ke YouTube ({size_str})...\n`[{bar}] {pct:.1f}%`")
+
+                    update_status(
+                        f"📤 Mengunggah ke YouTube... {spin}\n"
+                        f"`[{bar}] {pct:.1f}%`\n"
+                        f"📦 {format_size(uploaded)} / {size_str}\n"
+                        f"⚡ {format_speed(speed_bps)} | ⏱ Sisa: {format_eta(eta_sec)}"
+                    )
 
         new_video_id = response["id"]
         new_video_url = f"https://youtu.be/{new_video_id}"
@@ -599,7 +676,7 @@ def handle_callback(call):
         )
         return
 
-    # Mode Download (Fitur Lama + Progress Bar)
+    # Mode Download (dengan Progress Bar & Animasi Upload Telegram)
     url = session["url"]
     info = session["info"]
     safe_title = clean_filename(title) or "youtube_media"
@@ -648,7 +725,7 @@ def handle_callback(call):
             update_status("✅ Thumbnail HD berhasil dikirim!")
 
         elif action == "aud":
-            update_status("📥 Mengunduh & mengonversi ke MP3...")
+            update_status("📥 Menyiapkan unduhan Audio MP3...")
             ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
             ydl_opts.update({
                 "format": "bestaudio/best",
@@ -665,15 +742,23 @@ def handle_callback(call):
 
             files = os.listdir(work_dir)
             file_path = os.path.join(work_dir, files[0])
-            update_status("📤 Mengunggah MP3 ke Telegram...")
-            bot.send_chat_action(chat_id, "upload_audio")
-            with open(file_path, "rb") as audio_file:
-                bot.send_audio(chat_id, audio_file, title=title)
-            update_status("✅ Audio MP3 terkirim & file lokal dibersihkan!")
+            size_str = format_size(os.path.getsize(file_path))
+
+            stop_ev, anim_t = start_telegram_upload_animation(
+                chat_id, update_status, f"📤 Mengunggah MP3 ({size_str})...", action="upload_audio"
+            )
+            try:
+                with open(file_path, "rb") as audio_file:
+                    bot.send_audio(chat_id, audio_file, title=title)
+            finally:
+                stop_ev.set()
+                anim_t.join(timeout=1)
+
+            update_status(f"✅ Audio MP3 ({size_str}) terkirim & file lokal dibersihkan!")
 
         elif action == "vid":
             height = param
-            update_status(f"📥 Mengunduh Video {height}p...")
+            update_status(f"📥 Menyiapkan unduhan Video {height}p...")
             ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
             ydl_opts.update({
                 "format": f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]",
@@ -688,16 +773,22 @@ def handle_callback(call):
             file_path = os.path.join(work_dir, files[0])
             size_str = format_size(os.path.getsize(file_path))
 
-            update_status(f"📤 Mengunggah Video {height}p ({size_str}) ke Telegram...")
-            bot.send_chat_action(chat_id, "upload_video")
-            with open(file_path, "rb") as video_file:
-                bot.send_video(
-                    chat_id,
-                    video_file,
-                    caption=f"🎬 *{escape_md(title)}*\n⚙️ Kualitas: {height}p ({size_str})",
-                    parse_mode="Markdown",
-                    supports_streaming=True,
-                )
+            stop_ev, anim_t = start_telegram_upload_animation(
+                chat_id, update_status, f"📤 Mengunggah Video {height}p ({size_str})...", action="upload_video"
+            )
+            try:
+                with open(file_path, "rb") as video_file:
+                    bot.send_video(
+                        chat_id,
+                        video_file,
+                        caption=f"🎬 *{escape_md(title)}*\n⚙️ Kualitas: {height}p ({size_str})",
+                        parse_mode="Markdown",
+                        supports_streaming=True,
+                    )
+            finally:
+                stop_ev.set()
+                anim_t.join(timeout=1)
+
             update_status(f"✅ Selesai ({height}p - {size_str}) & memori Redfinger dibersihkan!")
 
     except Exception as e:
