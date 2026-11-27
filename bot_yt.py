@@ -2,6 +2,7 @@ import os
 import re
 import time
 import shutil
+import subprocess
 import threading
 import requests
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,57 @@ def sanitize_yt_metadata(info):
         total_len += len(t) + 3
 
     return title, desc, clean_tags
+
+
+def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thumb.jpg"):
+    """Unduh thumbnail HD dan otomatis crop ke rasio 16:9 (1280x720) jika sumbernya 4:3."""
+    try:
+        video_id_src = info.get("id")
+        need_crop = False
+        resp = requests.get(f"https://i.ytimg.com/vi/{video_id_src}/maxresdefault.jpg", timeout=15)
+
+        if resp.status_code != 200:
+            need_crop = True
+            for fallback_url in [
+                f"https://i.ytimg.com/vi/{video_id_src}/sddefault.jpg",
+                f"https://i.ytimg.com/vi/{video_id_src}/hqdefault.jpg",
+                fallback_thumb_url,
+            ]:
+                if fallback_url:
+                    r = requests.get(fallback_url, timeout=15)
+                    if r.status_code == 200:
+                        resp = r
+                        break
+
+        if resp.status_code != 200:
+            return None
+
+        raw_thumb = os.path.join(work_dir, "thumb_raw.jpg")
+        final_thumb = os.path.join(work_dir, output_name)
+        with open(raw_thumb, "wb") as f:
+            f.write(resp.content)
+
+        if need_crop:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", raw_thumb,
+                    "-vf", "crop=iw:min(ih\\,iw*9/16),scale=1280:720",
+                    "-q:v", "2", final_thumb,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            thumb_path = final_thumb
+        else:
+            shutil.copy(raw_thumb, final_thumb)
+            thumb_path = final_thumb
+
+        if os.path.getsize(thumb_path) >= 2 * 1024 * 1024:
+            return None
+        return thumb_path
+    except Exception:
+        return None
 
 
 def build_main_markup(msg_id):
@@ -315,19 +367,8 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
         total_size = os.path.getsize(video_path)
         size_str = format_size(total_size)
 
-        # 2. Unduh thumbnail HD
-        thumb_path = None
-        try:
-            video_id_src = info.get("id")
-            resp = requests.get(f"https://i.ytimg.com/vi/{video_id_src}/maxresdefault.jpg", timeout=15)
-            if resp.status_code != 200 and session.get("thumb_url"):
-                resp = requests.get(session["thumb_url"], timeout=15)
-            if resp.status_code == 200 and len(resp.content) < 2 * 1024 * 1024:
-                thumb_path = os.path.join(work_dir, "thumb.jpg")
-                with open(thumb_path, "wb") as f:
-                    f.write(resp.content)
-        except Exception:
-            thumb_path = None
+        # 2. Unduh thumbnail HD & pastikan rasio 16:9 penuh tanpa bingkai hitam
+        thumb_path = download_thumbnail_16_9(info, session.get("thumb_url"), work_dir, "thumb.jpg")
 
         # 3. Siapkan metadata & koneksi YouTube API
         update_status(f"🚀 Menghubungkan ke YouTube API ({size_str})...")
@@ -351,7 +392,6 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
             "status": status_body,
         }
 
-        # Chunk 2 MB agar progress bar & ETA update lebih halus
         media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=2 * 1024 * 1024, resumable=True)
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
@@ -391,16 +431,16 @@ def execute_youtube_upload(chat_id, bot_msg_id, is_photo, msg_id, privacy_status
         new_video_id = response["id"]
         new_video_url = f"https://youtu.be/{new_video_id}"
 
-        # 5. Pasang thumbnail HD
+        # 5. Pasang thumbnail HD 16:9
         thumb_note = ""
         if thumb_path and os.path.exists(thumb_path):
-            update_status("🖼️ Memasang Thumbnail HD ke video YouTube...")
+            update_status("🖼️ Memasang Thumbnail HD 16:9 ke video YouTube...")
             try:
                 youtube.thumbnails().set(
                     videoId=new_video_id,
                     media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
                 ).execute()
-                thumb_note = "✅ Thumbnail HD terpasang"
+                thumb_note = "✅ Thumbnail HD 16:9 terpasang"
             except Exception as te:
                 thumb_note = f"⚠️ Thumbnail gagal dipasang (`{str(te)[:80]}`)"
         else:
@@ -709,20 +749,14 @@ def handle_callback(call):
             update_status("✅ File `.txt` berhasil dikirim!")
 
         elif action == "thm":
-            update_status("⏳ Mengunduh Thumbnail resolusi tertinggi...")
-            video_id = info.get("id")
-            maxres_url = f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
-            resp = requests.get(maxres_url, timeout=15)
-            if resp.status_code != 200:
-                resp = requests.get(session["thumb_url"], timeout=15)
-
-            thm_path = os.path.join(work_dir, f"{safe_title}_HD.jpg")
-            with open(thm_path, "wb") as f:
-                f.write(resp.content)
+            update_status("⏳ Mengunduh & merapikan Thumbnail HD (16:9)...")
+            thm_path = download_thumbnail_16_9(info, session.get("thumb_url"), work_dir, f"{safe_title}_HD.jpg")
+            if not thm_path:
+                raise FileNotFoundError("Thumbnail tidak dapat diunduh.")
 
             with open(thm_path, "rb") as doc:
-                bot.send_document(chat_id, doc, caption=f"🖼️ Thumbnail HD: *{escape_md(title)}*", parse_mode="Markdown")
-            update_status("✅ Thumbnail HD berhasil dikirim!")
+                bot.send_document(chat_id, doc, caption=f"🖼️ Thumbnail HD (16:9): *{escape_md(title)}*", parse_mode="Markdown")
+            update_status("✅ Thumbnail HD (16:9) berhasil dikirim!")
 
         elif action == "aud":
             update_status("📥 Menyiapkan unduhan Audio MP3...")
