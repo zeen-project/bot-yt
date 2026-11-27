@@ -1,6 +1,8 @@
 # File sensitif (Jangan pernah upload ke GitHub)
 .env
 cookies.txt
+client_secret.json
+token.json
 
 # Folder unduhan sementara & cache Python
 dl_*/
