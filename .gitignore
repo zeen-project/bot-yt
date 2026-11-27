@@ -1,0 +1,9 @@
+# File sensitif (Jangan pernah upload ke GitHub)
+.env
+cookies.txt
+
+# Folder unduhan sementara & cache Python
+dl_*/
+__pycache__/
+*.pyc
+*.tmp
