@@ -1,19 +1,15 @@
-# File sensitif (Jangan pernah upload ke GitHub)
 .env
-cookies.txt
-client_secret.json
-token.json
-
-# Folder unduhan sementara & cache Python
-dl_*/
-__pycache__/
-*.pyc
-*.tmp
-
 client_secret.json
 token.json
 token.json.bak
-tokens/
+cookies.txt
+bot_config.json
 channels.json
+tokens/
 assets/
-temp/
+dl_*/
+raw_*/
+pod_*/
+seo_*.txt
+__pycache__/
+*.pyc
