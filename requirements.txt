@@ -1,4 +1,6 @@
-python-telegram-bot>=21.0
+pyTelegramBotAPI
+python-dotenv
+requests
 yt-dlp
 google-api-python-client
 google-auth-oauthlib
