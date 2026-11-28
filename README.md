@@ -1,26 +1,30 @@
-# 🤖 YouTube Downloader & Auto-Uploader Telegram Bot
+# 🤖 YouTube Downloader, Auto-Editor & Multi-Channel Uploader Bot
 
-Bot Telegram berbasis Python untuk berjalan 24/7 di **Termux (Android / Redfinger)** menggunakan **Local Bot API Server** (mendukung unggah file hingga 2 GB).
+Bot Telegram berbasis Python untuk berjalan 24/7 di **Termux (Android / Redfinger)** menggunakan **Local Bot API Server** (`localhost:8081`) dengan dukungan unggah dan unduh file hingga **2 GB**.
 
 ## ✨ Fitur Utama
-- **Pemisahan Akses (Admin vs Teman):** Teman hanya mendapat menu *Downloader* lewat sistem persetujuan 1 klik (`bot_config.json`), sementara fitur *Auto-Upload* & manajemen bot khusus Admin.
-- **Downloader Lengkap:** Video hingga 1080p+, Audio MP3, Thumbnail HD otomatis crop 16:9 (`1280x720`), dan ekspor metadata (`.txt`).
-- **Auto-Upload YouTube:** Upload langsung (Publik / Unlisted / Privat) atau terjadwal (`WIB`), edit judul, template deskripsi, pilihan kategori, serta pemasangan thumbnail 16:9 otomatis.
-- **Chat Bersih:** Kartu menu otomatis terhapus setelah unduhan Video/MP3 atau upload YouTube selesai.
-- **Pemeliharaan Jarak Jauh:** Update kode dari GitHub (`/update_bot`), update `yt-dlp` (`/update_ytdlp`), dan restart (`/restart`) langsung dari Telegram.
+- **Multi-Channel YouTube (OAuth Browser HP):** Hubungkan beberapa channel atau *Brand Account* langsung lewat `/addchannel` (kompatibel dengan Safari iPhone & Chrome Android) tanpa perlu memindahkan file token secara manual.
+- **Auto-Edit Video 16:9 (`FFmpeg`) + Preview 1 Frame:** Gabungkan *Intro*, *Video Utama + Overlay PNG transparan*, dan *Outro* otomatis ke format 720p 30fps (audio intro/outro maks. 70% + *fade*), lalu kirim pratinjau 1 frame dari tengah video utama untuk konfirmasi sebelum diunggah.
+- **Upload Video Mentahan hingga 2 GB:** Kirim langsung file video mentahan ke chat bot (atau ambil dari link YouTube) untuk di-auto-edit dan diunggah ke YouTube.
+- **Parser `SEO.txt` & Preset Gaming:** Otomatis membaca format `JUDUL / DESKRIPSI / TAG` dari file `.txt` maupun teks tempel, dilengkapi preset kategori *Gaming* (*Higgs Games Island*).
+- **Kelola Aset per Channel (`/aset`):** Atur `intro.mp4`, `outro.mp4`, dan `overlay.png` secara terpisah untuk masing-masing channel langsung dari Telegram.
+- **Kelola & Buat Podcast (`/podcast`):** Lihat daftar Podcast/Playlist channel atau buat Podcast baru lengkap dengan *auto-crop* cover rasio **1:1** (`1000x1000`).
+- **Pantau Jadwal Tayang (`/jadwal`):** Tampilkan daftar video terjadwal YouTube (zona waktu **WITA**) beserta antrean render/upload lokal di Redfinger.
+- **Pemisahan Akses (Admin vs Teman):** Teman hanya mendapat menu *Downloader* (Video 1080p+, MP3, Thumbnail HD 16:9 `1280x720`, ekspor metadata `.txt`) lewat persetujuan 1 klik (`bot_config.json`).
+- **Pemeliharaan Jarak Jauh:** Update kode dari GitHub (`/update_bot`), update `yt-dlp` (`/update_ytdlp`), cek penyimpanan (`/status`), dan restart (`/restart`) langsung dari Telegram.
 
 ---
 
 ## 🛠️ 1. Instalasi Awal di Termux
 
-Jalankan perintah berikut saat pertama kali menyiapkan perangkat baru:
+Jalankan perintah berikut saat menyiapkan perangkat baru:
 
 ```bash
 pkg update && pkg upgrade -y
 pkg install -y python ffmpeg nodejs tmux git nano
 ```
 
-Clone repository dan instal pustaka Python:
+Clone repository dan instal dependensi Python:
 
 ```bash
 cd ~
@@ -29,7 +33,7 @@ cd ~/bot-yt
 pip install -r requirements.txt
 ```
 
-*(Pastikan `telegram-bot-api` sudah terpasang di Termux untuk menjalankan Local Bot API Server di port `8081`.)*
+*(Pastikan `telegram-bot-api` sudah terpasang di Termux untuk menjalankan Local Bot API Server pada port `8081`.)*
 
 ---
 
@@ -50,9 +54,13 @@ TG_API_ID=12345678
 TG_API_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-File tambahan yang disimpan lokal di `~/bot-yt`:
-- `client_secret.json` & `token.json` — Kredensial OAuth YouTube Data API v3.
-- `cookies.txt` — (Opsional) Bisa langsung dikirim ke chat bot oleh Admin kapan saja.
+### Struktur File & Folder Lokal
+File berikut dikecualikan lewat `.gitignore` dan tersimpan lokal di `~/bot-yt`:
+- `client_secret.json` — Kredensial OAuth Google Cloud Console (*OAuth Consent Screen* disarankan berstatus **Published / In Production** agar token login tidak kedaluwarsa tiap 7 hari).
+- `tokens/<channel_id>.json` & `channels.json` — Token OAuth dan metadata multi-channel (otomatis dibuat lewat `/addchannel`).
+- `assets/<channel_id>/` — Menyimpan `intro.mp4`, `outro.mp4`, dan `overlay.png` per channel (diatur lewat `/aset`).
+- `cookies.txt` — (Opsional) Untuk membuka video YouTube berbatas usia (*age-restricted*). Cukup kirim file bernama `cookies.txt` langsung ke chat bot kapan saja.
+- `bot_config.json` — Konfigurasi daftar teman, template deskripsi, kategori, dan channel default.
 
 ---
 
@@ -67,13 +75,13 @@ cd ~/bot-yt
 bash setup_boot.sh
 ```
 
-4. Uji coba langsung tanpa perlu restart perangkat:
+4. Uji coba langsung tanpa restart perangkat:
 
 ```bash
 bash ~/.termux/boot/start-bot.sh && tmux ls
 ```
 
-Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila ada `/storage/emulated/0/test.py`), maka bot sudah aktif dan akan otomatis menyala setiap kali Redfinger di-restart.
+Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila aktif), maka seluruh layanan sudah berjalan dan akan menyala otomatis setiap kali Redfinger di-restart.
 
 ---
 
@@ -95,20 +103,25 @@ Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila ada `/storage/emulat
 - `/start` atau `/help` — Memulai bot & meminta persetujuan akses Downloader.
 
 ### Khusus Admin
-- `/status` — Cek sisa penyimpanan Redfinger, antrean aktif, dan status API.
+- `/channel` — Lihat daftar channel terhubung, atur channel default, refresh nama, atau hapus channel.
+- `/addchannel` — Tambah channel YouTube / Brand Account baru via login OAuth browser HP.
+- `/aset` — Kelola `intro.mp4`, `outro.mp4`, dan `overlay.png` per channel.
+- `/podcast` — Lihat daftar Podcast/Playlist atau buat Podcast baru (auto-crop cover 1:1).
+- `/jadwal` — Pantau jadwal tayang YouTube (**WITA**) & antrean render/upload lokal.
+- `/status` — Cek sisa penyimpanan Redfinger, antrean aktif, jumlah channel, dan status API.
 - `/setdeskripsi` — Atur atau hapus template deskripsi YouTube.
-- `/listuser` — Lihat daftar teman yang diizinkan.
-- `/tambahuser <ID>` | `/hapususer <ID>` — Tambah/cabut akses teman secara manual.
+- `/listuser` | `/tambahuser <ID>` | `/hapususer <ID>` — Kelola daftar teman akses Downloader.
 - `/update_bot` — Tarik kode terbaru dari GitHub & restart bot otomatis.
-- `/update_ytdlp` — Perbarui `yt-dlp` langsung dari Telegram.
+- `/update_ytdlp` — Perbarui `yt-dlp` dan `yt-dlp-ejs` langsung dari Telegram.
 - `/restart` — Mulai ulang proses `bot_yt.py`.
-- `/reset` — Bersihkan folder sisa unduhan & sesi aktif (`/reset all` untuk reset template & kategori).
-- `/bersihkan` — Hapus folder sementara (`dl_*`).
-- `/batal` — Batalkan proses input jadwal atau edit judul.
+- `/reset` | `/bersihkan` — Bersihkan folder sementara (`dl_*`, `raw_*`, `pod_*`) dan sesi aktif (`/reset all` untuk reset template & kategori).
+- `/batal` — Batalkan proses input yang sedang berjalan.
 
 ---
 
 ## 🩺 6. Troubleshooting Cepat
 
 - **`Connection refused` pada `localhost:8081`:** Local Bot API Server belum menyala. Jalankan ulang `bash ~/.termux/boot/start-bot.sh`.
-- **`Error code: 409 Conflict`:** Ada proses `bot_yt.py` ganda yang memakai token sama. Jalankan `pkill -9 -f bot_yt.py` lalu nyalakan ulang lewat `bash ~/.termux/boot/start-bot.sh`. Jika tetap muncul, berarti token aktif di perangkat lain — lakukan `/revoke` di `@BotFather` lalu perbarui `.env`.
+- **`Error code: 409 Conflict`:** Ada proses `bot_yt.py` ganda yang memakai token sama. Jalankan `pkill -9 -f bot_yt.py` lalu nyalakan ulang lewat `bash ~/.termux/boot/start-bot.sh`.
+- **`Sign in to confirm your age` saat mengunduh:** Video terkena pembatasan usia. Ekspor `cookies.txt` dari browser (ekstensi *Get cookies.txt LOCALLY* di mode Incognito) lalu kirim file tersebut sebagai Document ke chat bot.
+- **Kuota Upload Harian (`quotaExceeded`):** 1 proyek Google Cloud Console memiliki kuota 10.000 unit/hari (±5 upload lengkap per hari) dan otomatis reset pukul 00:00 PT (~15:00 WITA).
