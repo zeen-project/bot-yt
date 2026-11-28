@@ -1405,7 +1405,7 @@ def cmd_addchannel(message):
 
 def start_oauth_flow(chat_id):
     if not os.path.exists(CLIENT_SECRET_FILE):
-        bot.send_message(chat_id, "❌ File `client_secret.json` tidak ditemukan di folder bot.", parse_mode="Markdown")
+        bot.send_message(chat_id, "❌ File client_secret.json tidak ditemukan di folder bot.")
         return
     flow = Flow.from_client_secrets_file(
         CLIENT_SECRET_FILE, scopes=SCOPES, redirect_uri="http://localhost"
@@ -1413,18 +1413,20 @@ def start_oauth_flow(chat_id):
     auth_url, _ = flow.authorization_url(
         prompt="consent", access_type="offline", include_granted_scopes="true"
     )
+    mk = InlineKeyboardMarkup()
+    mk.row(InlineKeyboardButton("🔗 Buka Login Google", url=auth_url))
     sent = bot.send_message(
         chat_id,
-        "🔐 *Tambah Channel Baru (via Safari iPhone)*\n\n"
-        f"1️⃣ Buka link ini:\n{auth_url}\n\n"
-        "2️⃣ Login Google → pilih **Channel/Brand Account** → klik **Izinkan**.\n"
-        "3️⃣ Safari akan membuka halaman `localhost` error (*normal*).\n"
-        "4️⃣ **Salin seluruh URL** dari address bar Safari lalu kirim ke chat ini.\n"
-        "Ketik `/batal` untuk membatalkan.",
-        parse_mode="Markdown",
+        "🔐 Tambah Channel Baru\n\n"
+        "1️⃣ Tap tombol '🔗 Buka Login Google' di bawah (atau salin link ini ke Chrome/Safari):\n\n"
+        f"{auth_url}\n\n"
+        "2️⃣ Login Google → pilih Channel/Brand Account → klik Izinkan.\n"
+        "3️⃣ Browser akan membuka halaman localhost error (itu normal).\n"
+        "4️⃣ Salin seluruh URL dari address bar browser lalu kirim ke chat ini.\n"
+        "Ketik /batal untuk membatalkan.",
+        reply_markup=mk,
     )
     pending_input[chat_id] = {"type": "oauth_url", "flow": flow, "prompt_msg_id": sent.message_id}
-
 
 @bot.message_handler(commands=["aset"])
 def cmd_aset(message):
