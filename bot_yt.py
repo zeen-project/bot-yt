@@ -56,8 +56,8 @@ SCOPES = [
 ]
 
 # Zona waktu jadwal tayang (7 = WIB, 8 = WITA, 9 = WIT)
-TZ_OFFSET = 8
-TZ_LABEL = "WITA"
+TZ_OFFSET = 7
+TZ_LABEL = "WIB"
 LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET))
 
 # Maksimal proses berat berjalan bersamaan di Redfinger
