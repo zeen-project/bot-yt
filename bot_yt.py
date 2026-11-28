@@ -32,7 +32,7 @@ from googleapiclient.http import MediaFileUpload
 load_dotenv()
 
 # ==============================================================================
-# KONFIGURASI UTAMA (MEMBACA .env LAMA & LOCAL BOT API 2 GB)
+# KONFIGURASI UTAMA (MEMBACA .env & LOCAL BOT API 2 GB)
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -56,8 +56,8 @@ SCOPES = [
 ]
 
 # Zona waktu jadwal tayang (7 = WIB, 8 = WITA, 9 = WIT)
-TZ_OFFSET = 7
-TZ_LABEL = "WIB"
+TZ_OFFSET = 8
+TZ_LABEL = "WITA"
 LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET))
 
 # Maksimal proses berat berjalan bersamaan di Redfinger
@@ -110,6 +110,7 @@ def load_config():
     default_cfg = {
         "allowed_users": {},
         "desc_template": "",
+        "comment_template": "",
         "default_category": "20",
         "default_channel": "",
     }
@@ -241,10 +242,12 @@ def setup_bot_commands():
         admin_cmds = [
             BotCommand("start", "Mulai bot & lihat panduan"),
             BotCommand("channel", "Kelola multi-channel YouTube"),
-            BotCommand("addchannel", "Tambah channel via Safari iPhone"),
+            BotCommand("addchannel", "Tambah channel via Browser HP"),
             BotCommand("aset", "Kelola Intro, Outro & Overlay PNG"),
             BotCommand("podcast", "Kelola & buat Podcast YouTube"),
             BotCommand("jadwal", "Cek jadwal tayang & antrean lokal"),
+            BotCommand("komen", "Kirim komentar ke video YouTube"),
+            BotCommand("setkomen", "Atur template komentar otomatis"),
             BotCommand("status", "Cek memori Redfinger & antrean"),
             BotCommand("setdeskripsi", "Atur template deskripsi YouTube"),
             BotCommand("listuser", "Daftar teman yang diizinkan"),
@@ -476,7 +479,7 @@ def sanitize_yt_metadata(session):
 
 
 # ==============================================================================
-# ENGINE FFMPEG (AUTO-EDIT 16:9, PREVIEW 1 FRAME, CROP COVER 1:1 & THUMB 16:9)
+# ENGINE FFMPEG (AUTO-EDIT 16:9 ULTRAFAST, PREVIEW 1 FRAME, CROP 1:1 & 16:9)
 # ==============================================================================
 def run_cmd(cmd):
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -500,7 +503,7 @@ def get_media_info(file_path):
 def process_video_ffmpeg(main_path, out_path, mode, assets_dir):
     """
     Menggabungkan Intro -> Video Utama (+ Overlay PNG) -> Outro (1280x720 30fps Stereo 44.1kHz).
-    Audio intro/outro dibatasi 70% + fade-in/out.
+    Audio intro/outro dibatasi 70% + fade-in/out. Preset ultrafast untuk Redfinger.
     Return: timestamp detik tengah video utama untuk 1 frame preview.
     """
     main_dur, main_has_audio = get_media_info(main_path)
@@ -611,7 +614,7 @@ def process_video_ffmpeg(main_path, out_path, mode, assets_dir):
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filter_parts),
         "-map", v_map, "-map", a_map,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart", out_path,
     ])
@@ -677,7 +680,7 @@ def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thu
 
 
 # ==============================================================================
-# OPERASI YOUTUBE API (PODCAST, PLAYLIST, JADWAL)
+# OPERASI YOUTUBE API (PODCAST, PLAYLIST, JADWAL, KOMENTAR)
 # ==============================================================================
 def list_channel_playlists(channel_id):
     yt = get_youtube_service(channel_id)
@@ -758,6 +761,29 @@ def fetch_scheduled_videos(channel_id, ch_info):
     return scheduled
 
 
+def extract_video_id(url_or_id):
+    text = url_or_id.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
+        return text
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", text)
+    return m.group(1) if m else None
+
+
+def post_youtube_comment(channel_id, video_id, comment_text):
+    yt = get_youtube_service(channel_id)
+    yt.commentThreads().insert(
+        part="snippet",
+        body={
+            "snippet": {
+                "videoId": video_id,
+                "topLevelComment": {
+                    "snippet": {"textOriginal": comment_text}
+                },
+            }
+        },
+    ).execute()
+
+
 # ==============================================================================
 # BUILDER KEYBOARD & MENU
 # ==============================================================================
@@ -810,6 +836,11 @@ def build_upload_markup(session, msg_id):
     seo_lbl = "✅ SEO.txt" if session.get("seo_data") else ("Template" if session.get("use_template_desc") else "Asli")
     pl_lbl = session.get("playlist_title") or "Tidak ada"
 
+    cmt_val = session.get("comment_text")
+    if cmt_val is None:
+        cmt_val = bot_config.get("comment_template", "")
+    cmt_lbl = "✅ Terisi" if cmt_val else "Kosong"
+
     markup = InlineKeyboardMarkup()
     markup.row(
         InlineKeyboardButton(f"📺 Channel: {ch_title[:18]}", callback_data=f"cycle_ch|0|{msg_id}"),
@@ -824,6 +855,9 @@ def build_upload_markup(session, msg_id):
     markup.row(
         InlineKeyboardButton("✏️ Edit Judul", callback_data=f"edit_title|0|{msg_id}"),
         InlineKeyboardButton(f"📄 SEO/Desk: {seo_lbl}", callback_data=f"seo_menu|0|{msg_id}"),
+    )
+    markup.row(
+        InlineKeyboardButton(f"💬 Auto-Komen: {cmt_lbl}", callback_data=f"edit_comment|0|{msg_id}"),
     )
     markup.row(
         InlineKeyboardButton("🌐 Publik", callback_data=f"up_now|public|{msg_id}"),
@@ -852,6 +886,11 @@ def get_upload_menu_text(session):
     seo_info = "File SEO.txt terpasang" if session.get("seo_data") else (
         "Template Channel" if session.get("use_template_desc") else "Metadata Asli"
     )
+    cmt_active = session.get("comment_text")
+    if cmt_active is None:
+        cmt_active = bot_config.get("comment_template", "")
+    cmt_preview = f"`{escape_md(cmt_active[:45])}`" if cmt_active else "`Kosong`"
+
     return (
         f"🚀 *Pengaturan Upload YouTube:*\n"
         f"• Channel: `{escape_md(ch_label)}`\n"
@@ -859,7 +898,8 @@ def get_upload_menu_text(session):
         f"• Judul: `{escape_md(active_title[:75])}`\n"
         f"• SEO / Deskripsi: `{seo_info}`\n"
         f"• Kategori: `{cat_name}`\n"
-        f"• Podcast/Playlist: `{escape_md(pl_lbl)}`\n\n"
+        f"• Podcast/Playlist: `{escape_md(pl_lbl)}`\n"
+        f"• Auto-Komen: {cmt_preview}\n\n"
         f"👇 Atur opsi lalu pilih status tayang:"
     )
 
@@ -985,7 +1025,6 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
         work_dir = os.path.join(BASE_DIR, f"dl_up_{chat_id}_{msg_id}_{int(time.time())}")
         os.makedirs(work_dir, exist_ok=True)
         try:
-            # 1. Siapkan video sumber (dari YouTube atau video mentahan Telegram)
             if session.get("source_type") == "link":
                 local_queue[qid]["status"] = "Mengunduh sumber"
                 update_status("📥 Menyiapkan unduhan video sumber...")
@@ -1007,7 +1046,6 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                 src_video = session["local_video_path"]
                 thumb_path = None
 
-            # 2. Proses Auto-Edit FFmpeg
             edit_mode = session.get("edit_mode", "raw")
             final_video = os.path.join(work_dir, "final_output.mp4")
             adir = get_channel_assets_dir(ch_id)
@@ -1015,11 +1053,14 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
             update_status(f"🎬 Memproses video (`{EDIT_MODE_MAP.get(edit_mode)}`)...")
             preview_ts = process_video_ffmpeg(src_video, final_video, edit_mode, adir)
 
-            # 3. Ambil 1 Frame Preview dari tengah video utama
             preview_jpg = os.path.join(work_dir, "preview.jpg")
             extract_preview_frame(final_video, preview_ts, preview_jpg)
 
             yt_title, yt_desc, yt_tags = sanitize_yt_metadata(session)
+            cmt_text = session.get("comment_text")
+            if cmt_text is None:
+                cmt_text = bot_config.get("comment_template", "")
+
             job_id = uuid.uuid4().hex[:8]
             preview_jobs[job_id] = {
                 "work_dir": work_dir,
@@ -1033,6 +1074,7 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                 "game_preset": session.get("game_preset", ""),
                 "playlist_id": session.get("playlist_id"),
                 "playlist_title": session.get("playlist_title"),
+                "comment_text": cmt_text,
                 "privacy_status": privacy_status,
                 "publish_at_iso": publish_at_iso,
                 "jadwal_label": jadwal_label,
@@ -1173,6 +1215,19 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
                 except Exception as pe:
                     pl_note = f"\n⚠️ Gagal masuk Playlist (`{str(pe)[:60]}`)"
 
+            # Kirim Auto-Komen (khusus Publik / Unlisted)
+            cmt_note = ""
+            cmt_text = (job_data.get("comment_text") or "").strip()
+            if cmt_text:
+                if job_data["publish_at_iso"] or job_data["privacy_status"] == "private":
+                    cmt_note = "\n💬 _Auto-komen dilewati (video Privat/Terjadwal). Pakai /komen saat sudah tayang._"
+                else:
+                    try:
+                        post_youtube_comment(job_data["channel_id"], new_video_id, cmt_text)
+                        cmt_note = "\n💬 Komentar otomatis terkirim _(tinggal Pin di Studio)_"
+                    except Exception as ce:
+                        cmt_note = f"\n⚠️ Gagal kirim komentar (`{str(ce)[:60]}`)"
+
             game_hint = (
                 "\n🎮 _Tap tombol YouTube Studio untuk menautkan kartu game Higgs Games Island._"
                 if job_data.get("game_preset") == "hgi" else ""
@@ -1184,12 +1239,15 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
             final_caption = (
                 f"🎬 *{escape_md(job_data['title'])}*\n\n"
                 f"✅ *Berhasil Diunggah ke YouTube!*\n"
-                f"{mode_info}{thumb_note}{pl_note}{game_hint}"
+                f"{mode_info}{thumb_note}{pl_note}{cmt_note}{game_hint}"
             )
             done_markup = InlineKeyboardMarkup()
             done_markup.row(
                 InlineKeyboardButton("▶️ Buka Video", url=new_video_url),
                 InlineKeyboardButton("🛠 YouTube Studio", url=studio_url),
+            )
+            done_markup.row(
+                InlineKeyboardButton("💬 Tulis Komentar", callback_data=f"quick_cmt|{new_video_id}|{job_data['channel_id']}"),
             )
             bot.edit_message_caption(final_caption, chat_id, preview_msg_id, parse_mode="Markdown", reply_markup=done_markup)
 
@@ -1251,7 +1309,7 @@ def render_aset_status(cid):
         f"🎬 Intro (`intro.mp4`): {'✅ Tersedia' if has_in else '❌ Belum ada'}\n"
         f"🎞 Outro (`outro.mp4`): {'✅ Tersedia' if has_out else '❌ Belum ada'}\n"
         f"🖼 Overlay (`overlay.png`): {'✅ Tersedia' if has_ov else '❌ Belum ada'}\n\n"
-        f"_Kirim Overlay PNG sebagai **File/Document** agar transparansi tetap utuh._"
+        f"_Kirim Overlay PNG sebagai File/Document agar transparansi tetap utuh._"
     )
     mk = InlineKeyboardMarkup()
     mk.row(
@@ -1348,10 +1406,11 @@ def cmd_start(message):
             "• Kirim langsung **Video Mentahan (hingga 2 GB)** untuk Auto-Edit & Upload.\n"
             "• Kirim `cookies.txt` kapan saja untuk memperbarui sesi unduhan.\n\n"
             "*Menu Utama:*\n"
-            "• `/channel` | `/addchannel` — Multi-Channel OAuth (Safari iPhone)\n"
+            "• `/channel` | `/addchannel` — Multi-Channel OAuth (Browser HP)\n"
             "• `/aset` — Kelola Intro, Outro & Overlay PNG per channel\n"
             "• `/podcast` — Kelola & buat Podcast YouTube (auto-crop 1:1)\n"
             "• `/jadwal` — Cek jadwal tayang & antrean lokal\n"
+            "• `/komen` | `/setkomen` — Kirim komentar & template auto-komen\n"
             "• `/status` | `/setdeskripsi` | `/listuser` | `/update_bot` | `/restart`\n\n"
             f"🍪 Cookies: {status_cookie} | 📺 Channel: `{len(channels)}` terdaftar"
         )
@@ -1428,6 +1487,7 @@ def start_oauth_flow(chat_id):
     )
     pending_input[chat_id] = {"type": "oauth_url", "flow": flow, "prompt_msg_id": sent.message_id}
 
+
 @bot.message_handler(commands=["aset"])
 def cmd_aset(message):
     if not is_admin_id(message.from_user.id):
@@ -1461,6 +1521,48 @@ def cmd_jadwal(message):
         bot.edit_message_text(txt, message.chat.id, msg.message_id, parse_mode="Markdown", reply_markup=mk)
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+@bot.message_handler(commands=["setkomen"])
+def cmd_setkomen(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    if len(parts) == 2 and parts[1].strip().lower() == "hapus":
+        bot_config["comment_template"] = ""
+        save_config(bot_config)
+        bot.reply_to(message, "🗑️ Template komentar otomatis dihapus.")
+        return
+    if len(parts) == 2:
+        bot_config["comment_template"] = parts[1].strip()
+        save_config(bot_config)
+        bot.reply_to(message, "✅ Template komentar otomatis disimpan!")
+        return
+    curr = bot_config.get("comment_template")
+    prev = f"\n\n*Template saat ini:*\n`{escape_md(curr[:300])}`" if curr else ""
+    sent = bot.reply_to(
+        message,
+        f"💬 *Atur Template Komentar Otomatis*{prev}\n\n"
+        f"Kirim teks komentar bawaan (otomatis diposting tiap upload Publik/Unlisted).\n"
+        f"Ketik `/setkomen hapus` untuk menghapus, atau `/batal`.",
+        parse_mode="Markdown",
+    )
+    pending_input[chat_id] = {"type": "set_comment_tmpl", "prompt_msg_id": sent.message_id}
+
+
+@bot.message_handler(commands=["komen"])
+def cmd_komen(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    channels = load_channels()
+    if not channels:
+        bot.reply_to(message, "❌ Belum ada channel terdaftar. Gunakan `/addchannel`.", parse_mode="Markdown")
+        return
+    mk = InlineKeyboardMarkup()
+    for cid, ch in channels.items():
+        mk.row(InlineKeyboardButton(f"📺 {format_channel_label(ch)}", callback_data=f"cmt_ch|{cid}|0"))
+    bot.reply_to(message, "💬 *Kirim Komentar YouTube* — Pilih channel pengirim:", parse_mode="Markdown", reply_markup=mk)
 
 
 @bot.message_handler(commands=["status"])
@@ -1612,6 +1714,7 @@ def cmd_reset(message):
     preview_jobs.clear()
     if reset_all:
         bot_config["desc_template"] = ""
+        bot_config["comment_template"] = ""
         bot_config["default_category"] = "20"
         save_config(bot_config)
     bot.reply_to(message, f"🧹 *Reset Selesai* ({deleted} folder sementara dihapus).", parse_mode="Markdown")
@@ -1869,12 +1972,12 @@ def handle_pending_text(message):
     state = pending_input.get(chat_id)
     text = message.text.strip()
 
-    # 1. URL OAuth dari Safari iPhone
+    # 1. URL OAuth dari Browser HP
     if state["type"] == "oauth_url":
         try:
             code = parse_qs(urlparse(text).query).get("code", [None])[0]
             if not code:
-                bot.reply_to(message, "❌ Parameter `code=` tidak ditemukan. Pastikan salin seluruh URL dari address bar Safari.", parse_mode="Markdown")
+                bot.reply_to(message, "❌ Parameter `code=` tidak ditemukan. Pastikan salin seluruh URL dari address bar browser.", parse_mode="Markdown")
                 return
             flow = state["flow"]
             flow.fetch_token(code=code)
@@ -1919,7 +2022,16 @@ def handle_pending_text(message):
         bot.reply_to(message, "✅ Template deskripsi berhasil disimpan!")
         return
 
-    # 4. Paste Teks SEO langsung
+    # 4. Template Komentar Otomatis
+    if state["type"] == "set_comment_tmpl":
+        pending_input.pop(chat_id, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        bot_config["comment_template"] = text
+        save_config(bot_config)
+        bot.reply_to(message, "✅ Template komentar otomatis disimpan!")
+        return
+
+    # 5. Paste Teks SEO langsung
     if state["type"] == "await_seo":
         msg_id = state["msg_id"]
         session = user_sessions.get(msg_id)
@@ -1931,7 +2043,7 @@ def handle_pending_text(message):
             edit_bot_message(chat_id, state["bot_msg_id"], state["is_photo"], session["title"], get_upload_menu_text(session), build_upload_markup(session, msg_id))
         return
 
-    # 5. Edit Judul
+    # 6. Edit Judul
     if state["type"] == "edit_title":
         pending_input.pop(chat_id, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
@@ -1942,7 +2054,53 @@ def handle_pending_text(message):
             edit_bot_message(chat_id, state["bot_msg_id"], state["is_photo"], session["title"], get_upload_menu_text(session), build_upload_markup(session, msg_id))
         return
 
-    # 6. Jadwal Tayang
+    # 7. Edit Komentar Per Video di Menu Upload
+    if state["type"] == "edit_comment":
+        pending_input.pop(chat_id, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        msg_id = state["msg_id"]
+        session = user_sessions.get(msg_id)
+        if session:
+            session["comment_text"] = "" if text.lower() in ("hapus", "-") else text
+            edit_bot_message(
+                chat_id, state["bot_msg_id"], state["is_photo"],
+                session["title"], get_upload_menu_text(session), build_upload_markup(session, msg_id),
+            )
+        return
+
+    # 8. Input Link Video untuk /komen Manual
+    if state["type"] == "manual_cmt_url":
+        vid_id = extract_video_id(text)
+        if not vid_id:
+            bot.reply_to(message, "❌ Link YouTube tidak valid. Kirim ulang link video atau `/batal`.", parse_mode="Markdown")
+            return
+        state["type"] = "quick_cmt_text"
+        state["video_id"] = vid_id
+        bot.reply_to(message, f"💬 Video terdeteksi (`{vid_id}`).\nSekarang ketik isi komentarnya (atau `/batal`):", parse_mode="Markdown")
+        return
+
+    # 9. Kirim Komentar (dari Tombol Instan atau /komen Manual)
+    if state["type"] == "quick_cmt_text":
+        pending_input.pop(chat_id, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        wait = bot.reply_to(message, "⏳ Mengirim komentar ke YouTube...")
+        try:
+            post_youtube_comment(state["channel_id"], state["video_id"], text)
+            studio_url = f"https://studio.youtube.com/video/{state['video_id']}/comments"
+            mk = InlineKeyboardMarkup()
+            mk.row(InlineKeyboardButton("📌 Buka Komentar di Studio", url=studio_url))
+            bot.edit_message_text(
+                "✅ *Komentar berhasil diposting!*\n_Tap tombol di bawah jika ingin menyematkan (Pin) komentar._",
+                chat_id, wait.message_id, parse_mode="Markdown", reply_markup=mk,
+            )
+        except Exception as e:
+            bot.edit_message_text(
+                f"❌ Gagal mengirim komentar:\n`{escape_md(str(e)[:250])}`",
+                chat_id, wait.message_id, parse_mode="Markdown",
+            )
+        return
+
+    # 10. Jadwal Tayang
     if state["type"] == "schedule":
         try:
             dt_local = datetime.strptime(text, "%d-%m-%Y %H:%M").replace(tzinfo=LOCAL_TZ)
@@ -1962,7 +2120,7 @@ def handle_pending_text(message):
 
 
 # ==============================================================================
-# CALLBACK HANDLER (ADMIN, TEMAN, CHANNEL, ASET, PODCAST, JADWAL, PREVIEW)
+# CALLBACK HANDLER (ADMIN, TEMAN, CHANNEL, ASET, PODCAST, JADWAL, KOMEN, PREVIEW)
 # ==============================================================================
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback(call):
@@ -1992,8 +2150,8 @@ def handle_callback(call):
             bot.edit_message_text(f"❌ Permintaan *{escape_md(req['name'])}* (`{param}`) *DITOLAK*.", chat_id, bot_msg_id, parse_mode="Markdown")
         return
 
-    # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL & PREVIEW (ADMIN) ---
-    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "conf_up", "canc_up"):
+    # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL, KOMENTAR & PREVIEW (ADMIN) ---
+    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch", "quick_cmt", "conf_up", "canc_up"):
         if not is_admin_id(uid):
             bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
             return
@@ -2094,6 +2252,18 @@ def handle_callback(call):
             threading.Thread(target=_ref_jdw, daemon=True).start()
             return
 
+        if action == "cmt_ch":
+            bot.answer_callback_query(call.id, "Kirim link video YouTube")
+            sent = bot.send_message(chat_id, "🔗 Kirim **Link Video YouTube** yang ingin dikomentari (atau `/batal`):", parse_mode="Markdown")
+            pending_input[chat_id] = {"type": "manual_cmt_url", "channel_id": param, "prompt_msg_id": sent.message_id}
+            return
+
+        if action == "quick_cmt":
+            bot.answer_callback_query(call.id, "Ketik isi komentar")
+            sent = bot.send_message(chat_id, f"💬 Ketik isi komentar untuk video `{param}` (atau `/batal`):", parse_mode="Markdown")
+            pending_input[chat_id] = {"type": "quick_cmt_text", "video_id": param, "channel_id": msg_id, "prompt_msg_id": sent.message_id}
+            return
+
         if action == "conf_up":
             bot.answer_callback_query(call.id, "🚀 Memulai upload ke YouTube!")
             execute_final_youtube_upload(chat_id, bot_msg_id, param)
@@ -2121,7 +2291,7 @@ def handle_callback(call):
     title = session["title"]
     is_admin = is_admin_id(uid)
 
-    admin_only = {"menu_main", "menu_up", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "up_now", "up_sched"}
+    admin_only = {"menu_main", "menu_up", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "edit_comment", "up_now", "up_sched"}
     if action in admin_only and not is_admin:
         bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
         return
@@ -2228,6 +2398,19 @@ def handle_callback(call):
         sent = bot.send_message(chat_id, "✏️ Ketik judul baru (maks. 100 karakter) atau `/batal`.", parse_mode="Markdown")
         pending_input[chat_id] = {
             "type": "edit_title", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
+            "is_photo": is_photo, "prompt_msg_id": sent.message_id,
+        }
+        return
+
+    if action == "edit_comment":
+        bot.answer_callback_query(call.id, "💬 Ketik komentar untuk video ini")
+        sent = bot.send_message(
+            chat_id,
+            "💬 *Atur Auto-Komen Video Ini*\n\nKetik teks komentar (misalnya link download).\nKetik `-` atau `hapus` untuk menonaktifkan, atau `/batal`.",
+            parse_mode="Markdown",
+        )
+        pending_input[chat_id] = {
+            "type": "edit_comment", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
             "is_photo": is_photo, "prompt_msg_id": sent.message_id,
         }
         return
@@ -2341,5 +2524,5 @@ def handle_callback(call):
 
 
 setup_bot_commands()
-print("🚀 Bot YouTube Downloader & Auto-Uploader (Multi-Channel + Auto-Edit) aktif...")
+print("🚀 Bot YouTube Downloader & Auto-Uploader (Multi-Channel + Auto-Edit + Auto-Komen) aktif...")
 bot.infinity_polling(timeout=60, long_polling_timeout=60)
