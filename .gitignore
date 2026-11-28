@@ -12,5 +12,8 @@ __pycache__/
 
 client_secret.json
 token.json
-bot_config.json
-*.bak
+token.json.bak
+tokens/
+channels.json
+assets/
+temp/
