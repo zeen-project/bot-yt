@@ -43,6 +43,7 @@ CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "client_secret.json")
 LEGACY_TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
 CONFIG_FILE = os.path.join(BASE_DIR, "bot_config.json")
 CHANNELS_DB = os.path.join(BASE_DIR, "channels.json")
+PENDING_COMMENTS_FILE = os.path.join(BASE_DIR, "pending_comments.json")
 TOKENS_DIR = os.path.join(BASE_DIR, "tokens")
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 
@@ -97,6 +98,7 @@ local_queue = {}
 
 config_lock = threading.Lock()
 channels_lock = threading.Lock()
+comments_lock = threading.Lock()
 task_lock = threading.Lock()
 task_semaphore = threading.Semaphore(MAX_CONCURRENT)
 active_tasks = 0
@@ -104,7 +106,7 @@ queued_tasks = 0
 
 
 # ==============================================================================
-# KONFIGURASI, DATABASE CHANNEL & MULTI-CHANNEL OAUTH
+# KONFIGURASI, DATABASE CHANNEL, ANTREAN KOMENTAR & MULTI-CHANNEL OAUTH
 # ==============================================================================
 def load_config():
     default_cfg = {
@@ -144,6 +146,43 @@ def save_channels(data):
     with channels_lock:
         with open(CHANNELS_DB, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def load_pending_comments():
+    with comments_lock:
+        if not os.path.exists(PENDING_COMMENTS_FILE):
+            return []
+        try:
+            with open(PENDING_COMMENTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+
+def save_pending_comments(items):
+    with comments_lock:
+        with open(PENDING_COMMENTS_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=2, ensure_ascii=False)
+
+
+def add_pending_comment(channel_id, video_id, comment_text, publish_at_iso, chat_id, title=""):
+    dt_pub = datetime.fromisoformat(publish_at_iso.replace("Z", "+00:00"))
+    # Tambah jeda 60 detik agar status YouTube sudah benar-benar berubah ke Publik
+    next_try = (dt_pub + timedelta(seconds=60)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    items = load_pending_comments()
+    items.append({
+        "id": uuid.uuid4().hex[:8],
+        "channel_id": channel_id,
+        "video_id": video_id,
+        "comment_text": comment_text,
+        "publish_at_iso": publish_at_iso,
+        "next_try_iso": next_try,
+        "chat_id": chat_id,
+        "title": title or video_id,
+        "retries": 0,
+    })
+    save_pending_comments(items)
 
 
 def get_channel_assets_dir(channel_id):
@@ -245,7 +284,7 @@ def setup_bot_commands():
             BotCommand("addchannel", "Tambah channel via Browser HP"),
             BotCommand("aset", "Kelola Intro, Outro & Overlay PNG"),
             BotCommand("podcast", "Kelola & buat Podcast YouTube"),
-            BotCommand("jadwal", "Cek jadwal tayang & antrean lokal"),
+            BotCommand("jadwal", "Cek jadwal tayang, antrean & komen tertahan"),
             BotCommand("komen", "Kirim komentar ke video YouTube"),
             BotCommand("setkomen", "Atur template komentar otomatis"),
             BotCommand("status", "Cek memori Redfinger & antrean"),
@@ -680,7 +719,7 @@ def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thu
 
 
 # ==============================================================================
-# OPERASI YOUTUBE API (PODCAST, PLAYLIST, JADWAL, KOMENTAR)
+# OPERASI YOUTUBE API (PODCAST, PLAYLIST, JADWAL, KOMENTAR & AUTO-SCHEDULER)
 # ==============================================================================
 def list_channel_playlists(channel_id):
     yt = get_youtube_service(channel_id)
@@ -769,6 +808,21 @@ def extract_video_id(url_or_id):
     return m.group(1) if m else None
 
 
+def get_video_schedule_info(channel_id, video_id):
+    """Cek status visibilitas & publishAt video sebelum mengirim komentar (biaya 1 unit)."""
+    try:
+        yt = get_youtube_service(channel_id)
+        resp = yt.videos().list(part="snippet,status", id=video_id).execute()
+        items = resp.get("items", [])
+        if not items:
+            return None, None, video_id
+        st = items[0].get("status", {})
+        sn = items[0].get("snippet", {})
+        return st.get("privacyStatus"), st.get("publishAt"), sn.get("title", video_id)
+    except Exception:
+        return None, None, video_id
+
+
 def post_youtube_comment(channel_id, video_id, comment_text):
     yt = get_youtube_service(channel_id)
     yt.commentThreads().insert(
@@ -782,6 +836,70 @@ def post_youtube_comment(channel_id, video_id, comment_text):
             }
         },
     ).execute()
+
+
+def comment_scheduler_loop():
+    """Worker latar belakang: otomatis memposting komentar tertahan saat video terjadwal tayang."""
+    while True:
+        try:
+            items = load_pending_comments()
+            if items:
+                now_utc = datetime.now(timezone.utc)
+                remaining = []
+                changed = False
+
+                for it in items:
+                    next_iso = it.get("next_try_iso") or it.get("publish_at_iso")
+                    try:
+                        run_at = datetime.fromisoformat(next_iso.replace("Z", "+00:00"))
+                    except Exception:
+                        run_at = now_utc
+
+                    if now_utc < run_at:
+                        remaining.append(it)
+                        continue
+
+                    changed = True
+                    try:
+                        post_youtube_comment(it["channel_id"], it["video_id"], it["comment_text"])
+                        studio_url = f"https://studio.youtube.com/video/{it['video_id']}/comments"
+                        mk = InlineKeyboardMarkup()
+                        mk.row(InlineKeyboardButton("📌 Buka Komentar di Studio", url=studio_url))
+                        try:
+                            bot.send_message(
+                                it.get("chat_id", ADMIN_ID),
+                                f"✅ *Komentar Terjadwal Berhasil Diposting!*\n\n"
+                                f"🎬 *{escape_md(it.get('title', it['video_id']))}*\n"
+                                f"💬 `{escape_md(it['comment_text'][:120])}`\n\n"
+                                f"_Tap tombol di bawah untuk menyematkan (Pin) komentar._",
+                                parse_mode="Markdown",
+                                reply_markup=mk,
+                            )
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        it["retries"] = it.get("retries", 0) + 1
+                        if it["retries"] < 5:
+                            # Coba lagi 2 menit kemudian (antisipasi delay publikasi YouTube)
+                            it["next_try_iso"] = (now_utc + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            remaining.append(it)
+                        else:
+                            try:
+                                bot.send_message(
+                                    it.get("chat_id", ADMIN_ID),
+                                    f"❌ *Komentar Terjadwal Gagal (5x percobaan)*\n\n"
+                                    f"🎬 Video: `{it['video_id']}`\n"
+                                    f"Error: `{escape_md(str(e)[:220])}`",
+                                    parse_mode="Markdown",
+                                )
+                            except Exception:
+                                pass
+
+                if changed:
+                    save_pending_comments(remaining)
+        except Exception:
+            pass
+        time.sleep(45)
 
 
 # ==============================================================================
@@ -1215,12 +1333,22 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
                 except Exception as pe:
                     pl_note = f"\n⚠️ Gagal masuk Playlist (`{str(pe)[:60]}`)"
 
-            # Kirim Auto-Komen (khusus Publik / Unlisted)
+            # Kirim Auto-Komen (langsung untuk Publik/Unlisted, tahan & jadwalkan untuk Terjadwal)
             cmt_note = ""
             cmt_text = (job_data.get("comment_text") or "").strip()
             if cmt_text:
-                if job_data["publish_at_iso"] or job_data["privacy_status"] == "private":
-                    cmt_note = "\n💬 _Auto-komen dilewati (video Privat/Terjadwal). Pakai /komen saat sudah tayang._"
+                if job_data["publish_at_iso"]:
+                    add_pending_comment(
+                        job_data["channel_id"],
+                        new_video_id,
+                        cmt_text,
+                        job_data["publish_at_iso"],
+                        chat_id,
+                        job_data["title"],
+                    )
+                    cmt_note = f"\n💬 Komentar ditahan & otomatis diposting saat tayang (`{job_data['jadwal_label']} {TZ_LABEL}`)"
+                elif job_data["privacy_status"] == "private":
+                    cmt_note = "\n💬 _Auto-komen dilewati (video Privat tanpa jadwal)._"
                 else:
                     try:
                         post_youtube_comment(job_data["channel_id"], new_video_id, cmt_text)
@@ -1367,6 +1495,19 @@ def render_jadwal_text(filter_ch="all"):
                 f"  📺 {escape_md(it['channel'])} | 🕒 `{t_str}` ({hrs}j {mins}m lagi)"
             )
 
+    pend_cmts = load_pending_comments()
+    if filter_ch != "all":
+        pend_cmts = [c for c in pend_cmts if c.get("channel_id") == filter_ch]
+    if pend_cmts:
+        lines.append("\n💬 *Komentar Tertahan (Otomatis saat Tayang)*")
+        for c in pend_cmts[:10]:
+            try:
+                dt_l = datetime.fromisoformat(c["publish_at_iso"].replace("Z", "+00:00")).astimezone(LOCAL_TZ)
+                t_c = dt_l.strftime(f"%d %b, %H:%M {TZ_LABEL}")
+            except Exception:
+                t_c = "-"
+            lines.append(f"• `{c['video_id']}` ({t_c}) — _{escape_md(c['comment_text'][:40])}_")
+
     lines.append("\n⚙️ *Antrean Lokal (Redfinger)*")
     if not local_queue:
         lines.append("_(Tidak ada proses aktif)_")
@@ -1409,7 +1550,7 @@ def cmd_start(message):
             "• `/channel` | `/addchannel` — Multi-Channel OAuth (Browser HP)\n"
             "• `/aset` — Kelola Intro, Outro & Overlay PNG per channel\n"
             "• `/podcast` — Kelola & buat Podcast YouTube (auto-crop 1:1)\n"
-            "• `/jadwal` — Cek jadwal tayang & antrean lokal\n"
+            "• `/jadwal` — Cek jadwal tayang, antrean & komentar tertahan\n"
             "• `/komen` | `/setkomen` — Kirim komentar & template auto-komen\n"
             "• `/status` | `/setdeskripsi` | `/listuser` | `/update_bot` | `/restart`\n\n"
             f"🍪 Cookies: {status_cookie} | 📺 Channel: `{len(channels)}` terdaftar"
@@ -1479,7 +1620,7 @@ def start_oauth_flow(chat_id):
         "🔐 Tambah Channel Baru\n\n"
         "1️⃣ Tap tombol '🔗 Buka Login Google' di bawah (atau salin link ini ke Chrome/Safari):\n\n"
         f"{auth_url}\n\n"
-        "2️⃣ Login Google → pilih Channel/Brand Account → klik Izinkan.\n"
+        "2️⃣ Login Google → pilih Channel/Brand Account → centang SEMUA izin → klik Izinkan.\n"
         "3️⃣ Browser akan membuka halaman localhost error (itu normal).\n"
         "4️⃣ Salin seluruh URL dari address bar browser lalu kirim ke chat ini.\n"
         "Ketik /batal untuk membatalkan.",
@@ -1544,7 +1685,7 @@ def cmd_setkomen(message):
     sent = bot.reply_to(
         message,
         f"💬 *Atur Template Komentar Otomatis*{prev}\n\n"
-        f"Kirim teks komentar bawaan (otomatis diposting tiap upload Publik/Unlisted).\n"
+        f"Kirim teks komentar bawaan (otomatis diposting saat video Publik/Unlisted, atau ditahan hingga jam tayang untuk video Terjadwal).\n"
         f"Ketik `/setkomen hapus` untuk menghapus, atau `/batal`.",
         parse_mode="Markdown",
     )
@@ -1574,10 +1715,12 @@ def cmd_status(message):
     total_gb = usage.total / (1024 ** 3)
     used_pct = (usage.used / usage.total) * 100
     channels = load_channels()
+    pend_cmt_cnt = len(load_pending_comments())
     teks = (
         "📊 *Status Server Bot (Redfinger)*\n\n"
         f"💾 Penyimpanan: `{free_gb:.2f} GB` tersisa dari `{total_gb:.2f} GB` ({used_pct:.1f}%)\n"
         f"⚙️ Proses Aktif: `{active_tasks}/{MAX_CONCURRENT}` | ⏳ Antrean: `{queued_tasks}`\n"
+        f"💬 Komentar Tertahan: `{pend_cmt_cnt}` antrean\n"
         f"📺 Channel Terhubung: `{len(channels)}` channel\n"
         f"👥 Teman Diizinkan: `{len(bot_config['allowed_users'])}` orang\n"
         f"🍪 Cookies: `{'Aktif' if os.path.exists(COOKIES_FILE) else 'Belum ada'}`\n"
@@ -1712,12 +1855,15 @@ def cmd_reset(message):
     user_sessions.clear()
     pending_input.clear()
     preview_jobs.clear()
+    extra = ""
     if reset_all:
         bot_config["desc_template"] = ""
         bot_config["comment_template"] = ""
         bot_config["default_category"] = "20"
         save_config(bot_config)
-    bot.reply_to(message, f"🧹 *Reset Selesai* ({deleted} folder sementara dihapus).", parse_mode="Markdown")
+        save_pending_comments([])
+        extra = "\n⚙️ Template deskripsi, komentar & antrean komentar tertahan juga dibersihkan."
+    bot.reply_to(message, f"🧹 *Reset Selesai* ({deleted} folder sementara dihapus).{extra}", parse_mode="Markdown")
 
 
 @bot.message_handler(commands=["batal"])
@@ -2079,25 +2225,54 @@ def handle_pending_text(message):
         bot.reply_to(message, f"💬 Video terdeteksi (`{vid_id}`).\nSekarang ketik isi komentarnya (atau `/batal`):", parse_mode="Markdown")
         return
 
-    # 9. Kirim Komentar (dari Tombol Instan atau /komen Manual)
+    # 9. Kirim Komentar (deteksi otomatis jika video terjadwal -> tahan hingga tayang)
     if state["type"] == "quick_cmt_text":
         pending_input.pop(chat_id, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
-        wait = bot.reply_to(message, "⏳ Mengirim komentar ke YouTube...")
-        try:
-            post_youtube_comment(state["channel_id"], state["video_id"], text)
-            studio_url = f"https://studio.youtube.com/video/{state['video_id']}/comments"
-            mk = InlineKeyboardMarkup()
-            mk.row(InlineKeyboardButton("📌 Buka Komentar di Studio", url=studio_url))
-            bot.edit_message_text(
-                "✅ *Komentar berhasil diposting!*\n_Tap tombol di bawah jika ingin menyematkan (Pin) komentar._",
-                chat_id, wait.message_id, parse_mode="Markdown", reply_markup=mk,
-            )
-        except Exception as e:
-            bot.edit_message_text(
-                f"❌ Gagal mengirim komentar:\n`{escape_md(str(e)[:250])}`",
-                chat_id, wait.message_id, parse_mode="Markdown",
-            )
+        wait = bot.reply_to(message, "⏳ Mengecek status video & menyiapkan komentar...")
+
+        def _process_cmt():
+            try:
+                privacy, pub_iso, vtitle = get_video_schedule_info(state["channel_id"], state["video_id"])
+                if pub_iso:
+                    dt_pub = datetime.fromisoformat(pub_iso.replace("Z", "+00:00"))
+                    if dt_pub > datetime.now(timezone.utc):
+                        add_pending_comment(
+                            state["channel_id"], state["video_id"], text, pub_iso, chat_id, vtitle
+                        )
+                        dt_local = dt_pub.astimezone(LOCAL_TZ).strftime(f"%d %b %Y, %H:%M {TZ_LABEL}")
+                        bot.edit_message_text(
+                            f"⏳ *Video Masih Terjadwal Tayang!*\n\n"
+                            f"🎬 *{escape_md(vtitle)}*\n"
+                            f"📅 Jadwal: `{dt_local}`\n\n"
+                            f"💬 Komentar ditahan dan akan **otomatis diposting** ±1 menit setelah video tayang.\n"
+                            f"Cek daftar antrean di `/jadwal`.",
+                            chat_id, wait.message_id, parse_mode="Markdown",
+                        )
+                        return
+
+                if privacy == "private":
+                    bot.edit_message_text(
+                        "⚠️ Video ini berstatus *Privat* (tanpa jadwal tayang).\nYouTube API tidak mengizinkan komentar pada video Privat.",
+                        chat_id, wait.message_id, parse_mode="Markdown",
+                    )
+                    return
+
+                post_youtube_comment(state["channel_id"], state["video_id"], text)
+                studio_url = f"https://studio.youtube.com/video/{state['video_id']}/comments"
+                mk = InlineKeyboardMarkup()
+                mk.row(InlineKeyboardButton("📌 Buka Komentar di Studio", url=studio_url))
+                bot.edit_message_text(
+                    "✅ *Komentar berhasil diposting!*\n_Tap tombol di bawah jika ingin menyematkan (Pin) komentar._",
+                    chat_id, wait.message_id, parse_mode="Markdown", reply_markup=mk,
+                )
+            except Exception as e:
+                bot.edit_message_text(
+                    f"❌ Gagal mengirim komentar:\n`{escape_md(str(e)[:250])}`",
+                    chat_id, wait.message_id, parse_mode="Markdown",
+                )
+
+        threading.Thread(target=_process_cmt, daemon=True).start()
         return
 
     # 10. Jadwal Tayang
@@ -2524,5 +2699,6 @@ def handle_callback(call):
 
 
 setup_bot_commands()
-print("🚀 Bot YouTube Downloader & Auto-Uploader (Multi-Channel + Auto-Edit + Auto-Komen) aktif...")
+threading.Thread(target=comment_scheduler_loop, daemon=True).start()
+print("🚀 Bot YouTube Downloader & Auto-Uploader (Auto-Edit + Auto-Komen Terjadwal) aktif...")
 bot.infinity_polling(timeout=60, long_polling_timeout=60)
