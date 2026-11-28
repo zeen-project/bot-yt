@@ -13,3 +13,7 @@ pod_*/
 seo_*.txt
 __pycache__/
 *.pyc
+pending_comments.json
+quota_usage.json
+backup_bot_yt_*.zip
+.venv/

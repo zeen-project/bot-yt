@@ -9,7 +9,7 @@ Bot Telegram berbasis Python untuk berjalan 24/7 di **Termux (Android / Redfinge
 - **Parser `SEO.txt` & Preset Gaming:** Otomatis membaca format `JUDUL / DESKRIPSI / TAG` dari file `.txt` maupun teks tempel, dilengkapi preset kategori *Gaming* (*Higgs Games Island*).
 - **Kelola Aset per Channel (`/aset`):** Atur `intro.mp4`, `outro.mp4`, dan `overlay.png` secara terpisah untuk masing-masing channel langsung dari Telegram.
 - **Kelola & Buat Podcast (`/podcast`):** Lihat daftar Podcast/Playlist channel atau buat Podcast baru lengkap dengan *auto-crop* cover rasio **1:1** (`1000x1000`).
-- **Pantau Jadwal Tayang (`/jadwal`):** Tampilkan daftar video terjadwal YouTube (zona waktu **WITA**) beserta antrean render/upload lokal di Redfinger.
+- **Pantau Jadwal Tayang (`/jadwal`):** Tampilkan daftar video terjadwal YouTube (zona waktu **WIB**) beserta antrean render/upload lokal & komentar tertahan (bisa edit/hapus antrean).
 - **Pemisahan Akses (Admin vs Teman):** Teman hanya mendapat menu *Downloader* (Video 1080p+, MP3, Thumbnail HD 16:9 `1280x720`, ekspor metadata `.txt`) lewat persetujuan 1 klik (`bot_config.json`).
 - **Pemeliharaan Jarak Jauh:** Update kode dari GitHub (`/update_bot`), update `yt-dlp` (`/update_ytdlp`), cek penyimpanan (`/status`), dan restart (`/restart`) langsung dari Telegram.
 
@@ -107,9 +107,10 @@ Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila aktif), maka seluruh
 - `/addchannel` — Tambah channel YouTube / Brand Account baru via login OAuth browser HP.
 - `/aset` — Kelola `intro.mp4`, `outro.mp4`, dan `overlay.png` per channel.
 - `/podcast` — Lihat daftar Podcast/Playlist atau buat Podcast baru (auto-crop cover 1:1).
-- `/jadwal` — Pantau jadwal tayang YouTube (**WITA**) & antrean render/upload lokal.
-- `/status` — Cek sisa penyimpanan Redfinger, antrean aktif, jumlah channel, dan status API.
-- `/setdeskripsi` — Atur atau hapus template deskripsi YouTube.
+- `/jadwal` — Pantau jadwal tayang YouTube (**WIB**), antrean render/upload lokal, dan kelola komentar tertahan.
+- `/status` — Cek sisa penyimpanan Redfinger, estimasi kuota API harian, antrean aktif, jumlah channel, dan status API.
+- `/setdeskripsi` | `/setkomen` — Atur template deskripsi & auto-komen (Global atau Per Channel).
+- `/backup` — Unduh arsip `.zip` konfigurasi, token, dan aset bot ke Telegram.
 - `/listuser` | `/tambahuser <ID>` | `/hapususer <ID>` — Kelola daftar teman akses Downloader.
 - `/update_bot` — Tarik kode terbaru dari GitHub & restart bot otomatis.
 - `/update_ytdlp` — Perbarui `yt-dlp` dan `yt-dlp-ejs` langsung dari Telegram.
