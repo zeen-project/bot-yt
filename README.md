@@ -124,4 +124,4 @@ Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila aktif), maka seluruh
 - **`Connection refused` pada `localhost:8081`:** Local Bot API Server belum menyala. Jalankan ulang `bash ~/.termux/boot/start-bot.sh`.
 - **`Error code: 409 Conflict`:** Ada proses `bot_yt.py` ganda yang memakai token sama. Jalankan `pkill -9 -f bot_yt.py` lalu nyalakan ulang lewat `bash ~/.termux/boot/start-bot.sh`.
 - **`Sign in to confirm your age` saat mengunduh:** Video terkena pembatasan usia. Ekspor `cookies.txt` dari browser (ekstensi *Get cookies.txt LOCALLY* di mode Incognito) lalu kirim file tersebut sebagai Document ke chat bot.
-- **Kuota Upload Harian (`quotaExceeded`):** 1 proyek Google Cloud Console memiliki kuota 10.000 unit/hari (±5 upload lengkap per hari) dan otomatis reset pukul 00:00 PT (~15:00 WITA).
+- **Kuota Upload Harian (`quotaExceeded`):** 1 proyek Google Cloud Console memiliki kuota 10.000 unit/hari (±5 upload lengkap per hari) dan otomatis reset pukul 00:00 PT (~14:00 WIB).
