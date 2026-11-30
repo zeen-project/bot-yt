@@ -177,6 +177,9 @@ def load_config():
         "channel_templates": {},
         "default_category": "20",
         "default_channel": "",
+        "auto_backup_enabled": True,
+        "last_auto_backup_ts": 0,
+        "schedule_slots": ["12:00", "19:00"],
     }
     if os.path.exists(CONFIG_FILE):
         try:
@@ -532,6 +535,8 @@ def setup_bot_commands():
             BotCommand("status", "Cek memori Redfinger & antrean"),
             BotCommand("setdeskripsi", "Atur template deskripsi YouTube"),
             BotCommand("backup", "Backup konfigurasi & token ke zip"),
+            BotCommand("autobackup", "Atur auto-backup mingguan"),
+            BotCommand("setslot", "Atur jam tayang smart schedule"),
             BotCommand("listuser", "Daftar teman yang diizinkan"),
             BotCommand("tambahuser", "Tambah akses teman lewat ID"),
             BotCommand("hapususer", "Cabut akses teman"),
@@ -673,6 +678,42 @@ def get_ydl_base_opts(use_cookies=False, ck=None):
     if (ck if ck is not None else use_cookies) and os.path.exists(COOKIES_FILE):
         o["cookiefile"] = COOKIES_FILE
     return o
+
+
+_last_cookie_alert_ts = 0
+
+
+def is_cookie_auth_error(err):
+    msg = str(err).lower()
+    markers = (
+        "sign in to confirm your age",
+        "confirm you're not a bot",
+        "cookies are no longer valid",
+        "this video may be inappropriate",
+        "login_required",
+    )
+    return any(m in msg for m in markers)
+
+
+def notify_cookie_revoked(err, context_label=""):
+    global _last_cookie_alert_ts
+    if not is_cookie_auth_error(err):
+        return
+    now_ts = time.time()
+    if now_ts - _last_cookie_alert_ts < 900:
+        return
+    _last_cookie_alert_ts = now_ts
+    ctx = f" ({escape_md(context_label)})" if context_label else ""
+    try:
+        bot.send_message(
+            ADMIN_ID,
+            f"⚠️ *Peringatan: `cookies.txt` Kedaluwarsa / Revoked*{ctx}\n\n"
+            f"YouTube menolak sesi cookies saat ini:\n`{safe_err(err, 220)}`\n\n"
+            f"👉 Ekspor ulang `cookies.txt` dari mode Incognito (`youtube.com/robots.txt`) lalu kirim file-nya ke chat bot.",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
 
 
 # ==============================================================================
@@ -941,6 +982,15 @@ def crop_square_image(src_path, dst_path):
     ])
 
 
+def format_thumbnail_16_9(src_path, dst_path):
+    """Crop & resize gambar ke rasio 16:9 (1280x720) untuk thumbnail YouTube."""
+    run_cmd([
+        "ffmpeg", "-y", "-i", src_path,
+        "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+        "-q:v", "2", dst_path,
+    ])
+
+
 def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thumb.jpg"):
     try:
         video_id_src = info.get("id")
@@ -1116,6 +1166,11 @@ def comment_scheduler_loop():
             tick += 1
             if tick % 40 == 0:
                 cleanup_expired_state()
+            if tick % 120 == 0 and bot_config.get("auto_backup_enabled", True):
+                if time.time() - float(bot_config.get("last_auto_backup_ts", 0)) >= 7 * 24 * 3600:
+                    bot_config["last_auto_backup_ts"] = time.time()
+                    save_config(bot_config)
+                    threading.Thread(target=lambda: create_and_send_backup(ADMIN_ID, is_auto=True), daemon=True).start()
             items = load_pending_comments()
             if items:
                 now_utc = datetime.now(timezone.utc)
@@ -1525,6 +1580,7 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                 f"Periksa posisi overlay, lalu klik *✅ Lanjut Upload*."
             )
             mk = InlineKeyboardMarkup()
+            mk.row(InlineKeyboardButton("🖼 Ganti Thumbnail (16:9)", callback_data=f"set_thumb|{job_id}|0"))
             mk.row(
                 InlineKeyboardButton("✅ Lanjut Upload", callback_data=f"conf_up|{job_id}|0"),
                 InlineKeyboardButton("❌ Batal", callback_data=f"canc_up|{job_id}|0"),
@@ -1534,6 +1590,8 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                 bot.send_photo(chat_id, pf, caption=caption, parse_mode="Markdown", reply_markup=mk)
 
         except Exception as e:
+            if session.get("use_cookies"):
+                notify_cookie_revoked(e, f"Upload: {title[:30]}")
             shutil.rmtree(work_dir, ignore_errors=True)
             update_status(f"❌ Gagal memproses video:\n`{safe_err(e, 300)}`", show_retry=True)
 
@@ -2172,55 +2230,123 @@ def cmd_setdesc(message):
     )
 
 
+def create_and_send_backup(target_chat_id, wait_msg_id=None, is_auto=False):
+    ts = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
+    zip_path = os.path.join(BASE_DIR, f"backup_bot_yt_{ts}.zip")
+    try:
+        def _write_backup(include_assets):
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for fn in os.listdir(BASE_DIR):
+                    fp = os.path.join(BASE_DIR, fn)
+                    if os.path.isfile(fp) and (
+                        fn in (".env", "cookies.txt", "bot_config.json", "channels.json", "pending_comments.json", "quota_usage.json")
+                        or (fn.startswith("client_secret") and fn.endswith(".json"))
+                    ):
+                        zf.write(fp, arcname=os.path.join("backup-bot-yt", fn))
+                dirs_to_pack = [TOKENS_DIR] + ([ASSETS_DIR] if include_assets else [])
+                for root_dir in dirs_to_pack:
+                    if os.path.exists(root_dir):
+                        for root, _, files in os.walk(root_dir):
+                            for f in files:
+                                full = os.path.join(root, f)
+                                rel = os.path.relpath(full, BASE_DIR)
+                                zf.write(full, arcname=os.path.join("backup-bot-yt", rel))
+
+        _write_backup(include_assets=True)
+        note = "Lengkap (konfigurasi, token & aset)"
+        if not USE_LOCAL_BOT_API and os.path.getsize(zip_path) > 45 * 1024 * 1024:
+            _write_backup(include_assets=False)
+            note = "Konfigurasi & token saja (aset >45 MB dilewati karena mode Official API)"
+
+        sz = format_size(os.path.getsize(zip_path))
+        prefix = "🤖 *Auto-Backup Mingguan*" if is_auto else "📦 *Backup Bot Selesai*"
+        with open(zip_path, "rb") as doc:
+            bot.send_document(
+                target_chat_id, doc,
+                caption=f"{prefix} ({sz})\n_{note}_\n⚠️ _Simpan di tempat aman (berisi token & .env)._",
+                parse_mode="Markdown",
+            )
+        if wait_msg_id:
+            safe_delete(target_chat_id, wait_msg_id)
+    except Exception as e:
+        if wait_msg_id:
+            bot.edit_message_text(f"❌ Gagal membuat backup:\n`{safe_err(e, 250)}`", target_chat_id, wait_msg_id, parse_mode="Markdown")
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+
+
 @bot.message_handler(commands=["backup"])
 def cmd_backup(message):
     if not is_admin_id(message.from_user.id):
         return
     wait = bot.reply_to(message, "⏳ Mengarsipkan konfigurasi, token & aset...")
+    threading.Thread(target=lambda: create_and_send_backup(message.chat.id, wait.message_id, is_auto=False), daemon=True).start()
 
-    def _do_backup():
-        ts = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
-        zip_path = os.path.join(BASE_DIR, f"backup_bot_yt_{ts}.zip")
-        try:
-            def _write_backup(include_assets):
-                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for fn in os.listdir(BASE_DIR):
-                        fp = os.path.join(BASE_DIR, fn)
-                        if os.path.isfile(fp) and (
-                            fn in (".env", "cookies.txt", "bot_config.json", "channels.json", "pending_comments.json", "quota_usage.json")
-                            or (fn.startswith("client_secret") and fn.endswith(".json"))
-                        ):
-                            zf.write(fp, arcname=os.path.join("backup-bot-yt", fn))
-                    dirs_to_pack = [TOKENS_DIR] + ([ASSETS_DIR] if include_assets else [])
-                    for root_dir in dirs_to_pack:
-                        if os.path.exists(root_dir):
-                            for root, _, files in os.walk(root_dir):
-                                for f in files:
-                                    full = os.path.join(root, f)
-                                    rel = os.path.relpath(full, BASE_DIR)
-                                    zf.write(full, arcname=os.path.join("backup-bot-yt", rel))
 
-            _write_backup(include_assets=True)
-            note = "Lengkap (konfigurasi, token & aset)"
-            if not USE_LOCAL_BOT_API and os.path.getsize(zip_path) > 45 * 1024 * 1024:
-                _write_backup(include_assets=False)
-                note = "Konfigurasi & token saja (aset >45 MB dilewati karena mode Official API)"
+@bot.message_handler(commands=["autobackup"])
+def cmd_autobackup(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    parts = message.text.strip().split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if arg == "on":
+        bot_config["auto_backup_enabled"] = True
+        save_config(bot_config)
+        bot.reply_to(message, "✅ Auto-backup mingguan *DIAKTIFKAN* (dikirim setiap 7 hari ke chat Admin).", parse_mode="Markdown")
+    elif arg == "off":
+        bot_config["auto_backup_enabled"] = False
+        save_config(bot_config)
+        bot.reply_to(message, "🔕 Auto-backup mingguan *DINONAKTIFKAN*.", parse_mode="Markdown")
+    elif arg == "now":
+        wait = bot.reply_to(message, "⏳ Menjalankan backup sekarang ke chat Admin...")
+        bot_config["last_auto_backup_ts"] = time.time()
+        save_config(bot_config)
+        threading.Thread(target=lambda: create_and_send_backup(ADMIN_ID, wait.message_id if message.chat.id == ADMIN_ID else None, is_auto=True), daemon=True).start()
+    else:
+        st = "✅ Aktif" if bot_config.get("auto_backup_enabled", True) else "🔕 Nonaktif"
+        last_ts = float(bot_config.get("last_auto_backup_ts", 0))
+        last_lbl = datetime.fromtimestamp(last_ts, LOCAL_TZ).strftime("%d-%m-%Y %H:%M") if last_ts else "Belum pernah"
+        bot.reply_to(
+            message,
+            f"🤖 *Status Auto-Backup Mingguan:* {st}\n"
+            f"🕒 *Backup Terakhir:* `{last_lbl} {TZ_LABEL}`\n\n"
+            f"Gunakan `/autobackup on`, `/autobackup off`, atau `/autobackup now`.",
+            parse_mode="Markdown",
+        )
 
-            sz = format_size(os.path.getsize(zip_path))
-            with open(zip_path, "rb") as doc:
-                bot.send_document(
-                    message.chat.id, doc,
-                    caption=f"📦 *Backup Bot Selesai* ({sz})\n_{note}_\n⚠️ _Simpan di tempat aman (berisi token & .env)._",
-                    parse_mode="Markdown",
-                )
-            safe_delete(message.chat.id, wait.message_id)
-        except Exception as e:
-            bot.edit_message_text(f"❌ Gagal membuat backup:\n`{safe_err(e, 250)}`", message.chat.id, wait.message_id, parse_mode="Markdown")
-        finally:
-            if os.path.exists(zip_path):
-                os.remove(zip_path)
 
-    threading.Thread(target=_do_backup, daemon=True).start()
+@bot.message_handler(commands=["setslot"])
+def cmd_setslot(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    parts = message.text.strip().split(maxsplit=1)
+    if len(parts) == 1:
+        curr = bot_config.get("schedule_slots") or ["12:00", "19:00"]
+        bot.reply_to(
+            message,
+            f"⏰ *Slot Jam Tayang Smart Schedule ({TZ_LABEL}):*\n`{', '.join(curr)}`\n\n"
+            f"Untuk mengubah, ketik:\n`/setslot 12:00, 19:00`",
+            parse_mode="Markdown",
+        )
+        return
+    raw_slots = [s.strip() for s in re.split(r"[,;\s]+", parts[1]) if s.strip()]
+    valid_slots = []
+    for s in raw_slots:
+        m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", s)
+        if not m:
+            bot.reply_to(message, f"❌ Format jam tidak valid: `{escape_md(s)}`. Gunakan format `HH:MM` (contoh: `12:00, 19:00`).", parse_mode="Markdown")
+            return
+        hhmm = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+        if hhmm not in valid_slots:
+            valid_slots.append(hhmm)
+    if not valid_slots:
+        bot.reply_to(message, "❌ Minimal masukkan 1 slot jam tayang.")
+        return
+    valid_slots.sort()
+    bot_config["schedule_slots"] = valid_slots
+    save_config(bot_config)
+    bot.reply_to(message, f"✅ Slot Smart Schedule diperbarui ({TZ_LABEL}):\n`{', '.join(valid_slots)}`", parse_mode="Markdown")
 
 
 @bot.message_handler(commands=["update_ytdlp"])
@@ -2355,6 +2481,29 @@ def handle_media(message):
         bot.edit_message_text(f"✅ Aset *{atype}* tersimpan!\n\n{txt}", chat_id, wait.message_id, parse_mode="Markdown", reply_markup=mk)
         return
 
+    # 3b. Upload Custom Thumbnail untuk Preview Job
+    if state and state["type"] == "preview_thumb":
+        fid = message.document.file_id if message.document else (message.photo[-1].file_id if message.photo else None)
+        if not fid:
+            bot.reply_to(message, "❌ Kirim gambar JPG/PNG untuk thumbnail video.")
+            return
+        job = preview_jobs.get(state["job_id"])
+        pending_input.pop(chat_id, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        if not job or not os.path.exists(job["work_dir"]):
+            bot.reply_to(message, "⚠️ Job preview sudah kedaluwarsa.")
+            return
+        wait = bot.reply_to(message, "⏳ Memproses thumbnail 16:9 (`1280x720`)...", parse_mode="Markdown")
+        try:
+            raw_img = download_tg_file(fid, os.path.join(job["work_dir"], "custom_thumb_raw"))
+            custom_thumb = os.path.join(job["work_dir"], "custom_thumb.jpg")
+            format_thumbnail_16_9(raw_img, custom_thumb)
+            job["thumb_path"] = custom_thumb
+            bot.edit_message_text("✅ *Thumbnail custom 16:9 tersimpan!* Silakan klik *✅ Lanjut Upload* pada pesan preview di atas.", chat_id, wait.message_id, parse_mode="Markdown")
+        except Exception as e:
+            bot.edit_message_text(f"❌ Gagal memproses thumbnail:\n`{safe_err(e, 200)}`", chat_id, wait.message_id, parse_mode="Markdown")
+        return
+
     # 3. Upload Cover Podcast Baru (Auto-Crop 1:1)
     if state and state["type"] == "pod_thumb":
         fid = message.document.file_id if message.document else (message.photo[-1].file_id if message.photo else None)
@@ -2467,9 +2616,31 @@ def handle_youtube_link(message):
     if not is_allowed_id(uid):
         return
 
+    urls = re.findall(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", message.text)
+    if not urls:
+        urls = [message.text.strip()]
+    # Hapus duplikat sambil menjaga urutan
+    unique_urls = list(dict.fromkeys(urls))
+
+    if len(unique_urls) == 1:
+        _process_single_youtube_link(message, unique_urls[0], msg_id=str(message.message_id))
+        return
+
+    batch = unique_urls[:5]
+    extra_note = f"\n_(Maksimal 5 link per batch; {len(unique_urls) - 5} link sisanya dilewati.)_" if len(unique_urls) > 5 else ""
+    batch_msg = bot.reply_to(message, f"📦 Mendeteksi *{len(batch)}* link YouTube. Memindai satu per satu...{extra_note}", parse_mode="Markdown")
+
+    def _run_batch():
+        for idx, u in enumerate(batch, start=1):
+            _process_single_youtube_link(message, u, msg_id=f"{message.message_id}_{idx}")
+        safe_delete(message.chat.id, batch_msg.message_id)
+
+    threading.Thread(target=_run_batch, daemon=True).start()
+
+
+def _process_single_youtube_link(message, url, msg_id):
+    uid = message.from_user.id
     chat_id = message.chat.id
-    url = message.text.strip()
-    msg_id = str(message.message_id)
     is_admin = is_admin_id(uid)
     status_msg = bot.reply_to(message, "🔍 Memindai informasi video & thumbnail...")
 
@@ -2481,8 +2652,12 @@ def handle_youtube_link(message):
         except Exception:
             if os.path.exists(COOKIES_FILE):
                 used_cookies = True
-                with yt_dlp.YoutubeDL(get_ydl_base_opts(use_cookies=True)) as ydl:
-                    info = ydl.extract_info(url, download=False)
+                try:
+                    with yt_dlp.YoutubeDL(get_ydl_base_opts(use_cookies=True)) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                except Exception as ck_err:
+                    notify_cookie_revoked(ck_err, "Scan Link")
+                    raise
             else:
                 raise
 
@@ -2788,7 +2963,7 @@ def handle_callback(call):
         return
 
     # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL, KOMENTAR & PREVIEW (ADMIN) ---
-    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "ch_health", "tmpl_pick", "sched_cancel", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch", "quick_cmt", "conf_up", "canc_up"):
+    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "ch_health", "tmpl_pick", "sched_cancel", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch", "quick_cmt", "set_thumb", "conf_up", "canc_up"):
         if not is_admin_id(uid):
             bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
             return
@@ -2998,6 +3173,23 @@ def handle_callback(call):
             pending_input[chat_id] = {"type": "quick_cmt_text", "video_id": param, "channel_id": msg_id, "prompt_msg_id": sent.message_id}
             return
 
+        if action == "set_thumb":
+            if param not in preview_jobs:
+                bot.answer_callback_query(call.id, "⚠️ Job preview sudah kedaluwarsa.")
+                return
+            bot.answer_callback_query(call.id, "🖼 Kirim gambar thumbnail 16:9")
+            sent = bot.send_message(
+                chat_id,
+                "🖼 *Ganti Thumbnail Video*\n\nKirim foto/gambar (JPG/PNG) untuk thumbnail YouTube (otomatis di-crop 16:9 `1280x720`), atau ketik `/batal`.",
+                parse_mode="Markdown",
+            )
+            pending_input[chat_id] = {
+                "type": "preview_thumb",
+                "job_id": param,
+                "preview_msg_id": bot_msg_id,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
         if action == "conf_up":
             bot.answer_callback_query(call.id, "🚀 Memulai upload ke YouTube!")
             execute_final_youtube_upload(chat_id, bot_msg_id, param)
@@ -3165,11 +3357,13 @@ def handle_callback(call):
             b1 = InlineKeyboardButton(f"⚡ +2 Jam", callback_data=f"sched_q|plus2h|{msg_id}")
         b2 = InlineKeyboardButton(f"📅 Besok 19:00", callback_data=f"sched_q|tmrw19|{msg_id}")
         mk.row(b1, b2)
-        mk.row(InlineKeyboardButton("🤖 Slot Kosong Berikutnya (19:00)", callback_data=f"sched_q|next19|{msg_id}"))
+        slots_cfg = bot_config.get("schedule_slots") or ["12:00", "19:00"]
+        mk.row(InlineKeyboardButton(f"🤖 Slot Kosong Berikutnya ({', '.join(slots_cfg[:3])})", callback_data=f"sched_q|next19|{msg_id}"))
         mk.row(InlineKeyboardButton("❌ Batal", callback_data="sched_cancel|0|0"))
         sent = bot.send_message(
             chat_id,
             f"📅 *Jadwalkan Tayang ({TZ_LABEL})*\n"
+            f"Slot aktif: `{'`, `'.join(slots_cfg)}` _(ubah via /setslot)_\n"
             f"Pilih tombol cepat di bawah, atau ketik manual `DD-MM-YYYY HH:MM` (contoh: `29-11-2026 19:00`).\n"
             f"Ketik `/batal` untuk batal.",
             parse_mode="Markdown",
@@ -3202,22 +3396,45 @@ def handle_callback(call):
                         dt_local += timedelta(minutes=30)
                 elif param == "tmrw19":
                     dt_local = (now_l + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
-                else:  # next19
+                else:  # next19 / smart slot
                     ch_id = session.get("channel_id")
                     channels = load_channels()
-                    busy_dates = set()
+                    busy_times = []
                     if ch_id and ch_id in channels:
                         try:
                             for sv in fetch_scheduled_videos(ch_id, channels[ch_id]):
-                                busy_dates.add(sv["publish_local"].date())
+                                busy_times.append(sv["publish_local"])
                         except Exception:
                             pass
-                    cand = (now_l + timedelta(days=1)).date()
-                    for _ in range(30):
-                        if cand not in busy_dates:
+                    slots_cfg = bot_config.get("schedule_slots") or ["12:00", "19:00"]
+                    slot_hm = []
+                    for s in slots_cfg:
+                        try:
+                            hh, mm = map(int, s.split(":"))
+                            slot_hm.append((hh, mm))
+                        except Exception:
+                            pass
+                    if not slot_hm:
+                        slot_hm = [(19, 0)]
+                    slot_hm.sort()
+
+                    dt_local = None
+                    min_allowed = now_l + timedelta(minutes=15)
+                    for day_off in range(31):
+                        d = (now_l + timedelta(days=day_off)).date()
+                        for hh, mm in slot_hm:
+                            cand_dt = datetime(d.year, d.month, d.day, hh, mm, tzinfo=LOCAL_TZ)
+                            if cand_dt <= min_allowed:
+                                continue
+                            if any(abs((cand_dt - bt).total_seconds()) < 5400 for bt in busy_times):
+                                continue
+                            dt_local = cand_dt
                             break
-                        cand += timedelta(days=1)
-                    dt_local = datetime(cand.year, cand.month, cand.day, 19, 0, tzinfo=LOCAL_TZ)
+                        if dt_local is not None:
+                            break
+                    if dt_local is None:
+                        cand = (now_l + timedelta(days=1)).date()
+                        dt_local = datetime(cand.year, cand.month, cand.day, slot_hm[0][0], slot_hm[0][1], tzinfo=LOCAL_TZ)
 
                 dt_utc = dt_local.astimezone(timezone.utc)
                 lbl = dt_local.strftime("%d-%m-%Y %H:%M")
@@ -3313,6 +3530,8 @@ def handle_callback(call):
                 safe_delete(chat_id, bot_msg_id)
 
         except Exception as e:
+            if session.get("use_cookies"):
+                notify_cookie_revoked(e, f"Download: {title[:30]}")
             update_status(f"❌ Terjadi kesalahan:\n`{safe_err(e, 250)}`", keep_markup=True)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
