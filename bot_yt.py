@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import telebot
 from telebot import apihelper
+from telebot.handler_backends import CancelUpdate
 from telebot.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
@@ -37,6 +38,8 @@ load_dotenv()
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ALLOWED_GROUP_ID = int(os.getenv("ALLOWED_GROUP_ID", "0"))
+ALLOWED_TOPIC_ID = int(os.getenv("ALLOWED_TOPIC_ID", "0"))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
@@ -94,8 +97,47 @@ if USE_LOCAL_BOT_API:
     apihelper.FILE_URL = f"{LOCAL_BOT_API_URL}/file/bot{{0}}/{{1}}"
 apihelper.READ_TIMEOUT = 600
 apihelper.CONNECT_TIMEOUT = 60
+apihelper.ENABLE_MIDDLEWARE = True
 
 bot = telebot.TeleBot(BOT_TOKEN)
+
+
+def is_allowed_chat_context(chat, thread_id=None):
+    """Izinkan private chat (untuk admin & teman) atau topik khusus di grup target."""
+    if chat is None:
+        return False
+    if chat.type == "private":
+        return True
+    if ALLOWED_GROUP_ID == 0 or chat.id != ALLOWED_GROUP_ID:
+        return False
+    if ALLOWED_TOPIC_ID != 0 and (thread_id or 0) != ALLOWED_TOPIC_ID:
+        return False
+    return True
+
+
+def _wrap_thread_send(method):
+    def wrapped(chat_id, *args, **kwargs):
+        if ALLOWED_GROUP_ID != 0 and ALLOWED_TOPIC_ID != 0 and chat_id == ALLOWED_GROUP_ID:
+            kwargs.setdefault("message_thread_id", ALLOWED_TOPIC_ID)
+        return method(chat_id, *args, **kwargs)
+    return wrapped
+
+
+for _send_method in ("send_message", "send_photo", "send_video", "send_document", "send_audio", "send_chat_action"):
+    setattr(bot, _send_method, _wrap_thread_send(getattr(bot, _send_method)))
+
+
+@bot.middleware_handler(update_types=["message"])
+def filter_group_topic_message(bot_instance, message):
+    if not is_allowed_chat_context(message.chat, getattr(message, "message_thread_id", None)):
+        return CancelUpdate()
+
+
+@bot.middleware_handler(update_types=["callback_query"])
+def filter_group_topic_callback(bot_instance, call):
+    msg = call.message
+    if not msg or not is_allowed_chat_context(msg.chat, getattr(msg, "message_thread_id", None)):
+        return CancelUpdate()
 
 user_sessions = {}
 pending_input = {}
