@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import telebot
 from telebot import apihelper
-from telebot.handler_backends import CancelUpdate
+from telebot.handler_backends import BaseMiddleware, CancelUpdate
 from telebot.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
@@ -97,9 +97,8 @@ if USE_LOCAL_BOT_API:
     apihelper.FILE_URL = f"{LOCAL_BOT_API_URL}/file/bot{{0}}/{{1}}"
 apihelper.READ_TIMEOUT = 600
 apihelper.CONNECT_TIMEOUT = 60
-apihelper.ENABLE_MIDDLEWARE = True
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, use_class_middlewares=True)
 
 
 def is_allowed_chat_context(chat, thread_id=None):
@@ -127,17 +126,29 @@ for _send_method in ("send_message", "send_photo", "send_video", "send_document"
     setattr(bot, _send_method, _wrap_thread_send(getattr(bot, _send_method)))
 
 
-@bot.middleware_handler(update_types=["message"])
-def filter_group_topic_message(bot_instance, message):
-    if not is_allowed_chat_context(message.chat, getattr(message, "message_thread_id", None)):
-        return CancelUpdate()
+class TopicFilterMiddleware(BaseMiddleware):
+    def __init__(self):
+        super().__init__()
+        self.update_sensitive = True
+        self.update_types = ["message", "callback_query"]
+
+    def pre_process_message(self, message, data):
+        if not is_allowed_chat_context(message.chat, getattr(message, "message_thread_id", None)):
+            return CancelUpdate()
+
+    def post_process_message(self, message, data, exception):
+        pass
+
+    def pre_process_callback_query(self, call, data):
+        msg = call.message
+        if not msg or not is_allowed_chat_context(msg.chat, getattr(msg, "message_thread_id", None)):
+            return CancelUpdate()
+
+    def post_process_callback_query(self, call, data, exception):
+        pass
 
 
-@bot.middleware_handler(update_types=["callback_query"])
-def filter_group_topic_callback(bot_instance, call):
-    msg = call.message
-    if not msg or not is_allowed_chat_context(msg.chat, getattr(msg, "message_thread_id", None)):
-        return CancelUpdate()
+bot.setup_middleware(TopicFilterMiddleware())
 
 user_sessions = {}
 pending_input = {}
