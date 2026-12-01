@@ -6,8 +6,10 @@ import time
 import uuid
 import shutil
 import zipfile
+import tempfile
 import subprocess
 import threading
+from contextlib import contextmanager
 import requests
 from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta, timezone
@@ -666,7 +668,8 @@ def make_bar(percent, length=10):
     return "▓" * filled + "░" * (length - filled)
 
 
-def get_ydl_base_opts(use_cookies=False, ck=None):
+def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
+    need_cookies = bool(ck if ck is not None else use_cookies)
     o = {
         "quiet": True,
         "no_warnings": True,
@@ -674,10 +677,38 @@ def get_ydl_base_opts(use_cookies=False, ck=None):
         "nocheckcertificate": True,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["web", "mweb", "tv"] if need_cookies else ["android_vr", "tv", "web"]
+            }
+        },
     }
-    if (ck if ck is not None else use_cookies) and os.path.exists(COOKIES_FILE):
-        o["cookiefile"] = COOKIES_FILE
+    target_cookie = cookie_path or COOKIES_FILE
+    if need_cookies and os.path.exists(target_cookie):
+        o["cookiefile"] = target_cookie
     return o
+
+
+@contextmanager
+def open_ydl(use_cookies=False, extra_opts=None):
+    """Open YoutubeDL using a temporary copy of cookies.txt so yt-dlp never overwrites the original."""
+    tmp_cookie = None
+    if use_cookies and os.path.exists(COOKIES_FILE):
+        fd, tmp_cookie = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
+        os.close(fd)
+        shutil.copyfile(COOKIES_FILE, tmp_cookie)
+    try:
+        opts = get_ydl_base_opts(use_cookies=use_cookies, cookie_path=tmp_cookie)
+        if extra_opts:
+            opts.update(extra_opts)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            yield ydl
+    finally:
+        if tmp_cookie and os.path.exists(tmp_cookie):
+            try:
+                os.remove(tmp_cookie)
+            except OSError:
+                pass
 
 
 _last_cookie_alert_ts = 0
@@ -1513,14 +1544,13 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
             if session.get("source_type") == "link":
                 set_queue_status(qid, "Mengunduh sumber")
                 update_status("📥 Menyiapkan unduhan video sumber...")
-                ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
-                ydl_opts.update({
+                extra_opts = {
                     "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
                     "outtmpl": os.path.join(work_dir, f"{safe_title}.%(ext)s"),
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(update_status, "📥 Mengunduh video sumber")],
-                })
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                }
+                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
                     ydl.download([session["url"]])
                 src_video = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
                 thumb_path = download_thumbnail_16_9(session["info"], session.get("thumb_url"), work_dir, "thumb.jpg")
@@ -2647,13 +2677,13 @@ def _process_single_youtube_link(message, url, msg_id):
     try:
         used_cookies = False
         try:
-            with yt_dlp.YoutubeDL(get_ydl_base_opts(use_cookies=False)) as ydl:
+            with open_ydl(use_cookies=False) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception:
             if os.path.exists(COOKIES_FILE):
                 used_cookies = True
                 try:
-                    with yt_dlp.YoutubeDL(get_ydl_base_opts(use_cookies=True)) as ydl:
+                    with open_ydl(use_cookies=True) as ydl:
                         info = ydl.extract_info(url, download=False)
                 except Exception as ck_err:
                     notify_cookie_revoked(ck_err, "Scan Link")
@@ -3487,14 +3517,13 @@ def handle_callback(call):
 
             elif action == "aud":
                 update_status("📥 Mengunduh Audio MP3...", keep_markup=False)
-                ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
-                ydl_opts.update({
+                extra_opts = {
                     "format": "bestaudio/best",
                     "outtmpl": os.path.join(work_dir, f"{safe_title}.%(ext)s"),
                     "progress_hooks": [make_progress_hook(lambda t: update_status(t, False), "📥 Mengunduh Audio")],
                     "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
-                })
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                }
+                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
                     ydl.download([url])
                 file_path = find_downloaded_file(work_dir, (".mp3", ".m4a", ".webm", ".opus"))
                 stop_ev, anim_t = start_telegram_upload_animation(chat_id, lambda t: update_status(t, False), f"📤 Mengunggah MP3 ({format_size(os.path.getsize(file_path))})...", "upload_audio")
@@ -3509,14 +3538,13 @@ def handle_callback(call):
             elif action == "vid":
                 height = param
                 update_status(f"📥 Mengunduh Video {height}p...", keep_markup=False)
-                ydl_opts = get_ydl_base_opts(use_cookies=session.get("use_cookies", False))
-                ydl_opts.update({
+                extra_opts = {
                     "format": f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]",
                     "outtmpl": os.path.join(work_dir, f"{safe_title}_{height}p.%(ext)s"),
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(lambda t: update_status(t, False), f"📥 Mengunduh {height}p")],
-                })
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                }
+                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
                     ydl.download([url])
                 file_path = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
                 sz = format_size(os.path.getsize(file_path))
