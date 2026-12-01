@@ -3659,15 +3659,28 @@ def handle_callback(call):
     if action == "up_sched":
         bot.answer_callback_query(call.id, f"📅 Pilih slot atau ketik jadwal ({TZ_LABEL})")
         now_l = datetime.now(LOCAL_TZ)
-        today_19 = now_l.replace(hour=19, minute=0, second=0, microsecond=0)
-        mk = InlineKeyboardMarkup()
-        if today_19 > now_l + timedelta(minutes=10):
-            b1 = InlineKeyboardButton(f"⚡ Hari Ini 19:00", callback_data=f"sched_q|today19|{msg_id}")
-        else:
-            b1 = InlineKeyboardButton(f"⚡ +2 Jam", callback_data=f"sched_q|plus2h|{msg_id}")
-        b2 = InlineKeyboardButton(f"📅 Besok 19:00", callback_data=f"sched_q|tmrw19|{msg_id}")
-        mk.row(b1, b2)
         slots_cfg = bot_config.get("schedule_slots") or ["12:00", "19:00"]
+        mk = InlineKeyboardMarkup()
+        added_plus2h = False
+        for s in slots_cfg[:3]:
+            try:
+                hh, mm = map(int, s.split(":"))
+            except Exception:
+                continue
+            hhmm_code = f"{hh:02d}{mm:02d}"
+            today_slot = now_l.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if today_slot > now_l + timedelta(minutes=10):
+                b1 = InlineKeyboardButton(f"⚡ Hari Ini {hh:02d}:{mm:02d}", callback_data=f"sched_q|today_{hhmm_code}|{msg_id}")
+            elif not added_plus2h:
+                b1 = InlineKeyboardButton("⚡ +2 Jam", callback_data=f"sched_q|plus2h|{msg_id}")
+                added_plus2h = True
+            else:
+                b1 = None
+            b2 = InlineKeyboardButton(f"📅 Besok {hh:02d}:{mm:02d}", callback_data=f"sched_q|tmrw_{hhmm_code}|{msg_id}")
+            if b1 is not None:
+                mk.row(b1, b2)
+            else:
+                mk.row(b2)
         mk.row(InlineKeyboardButton(f"🤖 Slot Kosong Berikutnya ({', '.join(slots_cfg[:3])})", callback_data=f"sched_q|next19|{msg_id}"))
         mk.row(InlineKeyboardButton("❌ Batal", callback_data="sched_cancel|0|0"))
         sent = bot.send_message(
@@ -3694,8 +3707,9 @@ def handle_callback(call):
         def _run_quick_sched():
             try:
                 now_l = datetime.now(LOCAL_TZ)
-                if param == "today19":
-                    dt_local = now_l.replace(hour=19, minute=0, second=0, microsecond=0)
+                if param.startswith("today_") and len(param) == 10:
+                    hh, mm = int(param[6:8]), int(param[8:10])
+                    dt_local = now_l.replace(hour=hh, minute=mm, second=0, microsecond=0)
                     if dt_local <= now_l + timedelta(minutes=2):
                         dt_local = now_l + timedelta(hours=2)
                 elif param == "plus2h":
@@ -3704,8 +3718,9 @@ def handle_callback(call):
                     dt_local = base.replace(minute=mins, second=0, microsecond=0)
                     if dt_local <= now_l + timedelta(minutes=2):
                         dt_local += timedelta(minutes=30)
-                elif param == "tmrw19":
-                    dt_local = (now_l + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
+                elif param.startswith("tmrw_") and len(param) == 10:
+                    hh, mm = int(param[6:8]), int(param[8:10])
+                    dt_local = (now_l + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
                 else:  # next19 / smart slot
                     ch_id = session.get("channel_id")
                     channels = get_accessible_channels(uid)
