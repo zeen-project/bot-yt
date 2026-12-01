@@ -103,12 +103,29 @@ apihelper.CONNECT_TIMEOUT = 60
 bot = telebot.TeleBot(BOT_TOKEN, use_class_middlewares=True)
 
 
-def is_allowed_chat_context(chat, thread_id=None):
-    """Izinkan private chat (untuk admin & teman) atau topik khusus di grup target."""
+def get_admin_notify_chat_id():
+    ch = bot_config.get("admin_notify_chat")
+    if ch in (ADMIN_ID, ALLOWED_GROUP_ID) and ch != 0:
+        return ch
+    return ADMIN_ID
+
+
+def set_admin_notify_chat(chat_id):
+    if chat_id not in (ADMIN_ID, ALLOWED_GROUP_ID) or chat_id == 0:
+        return
+    if bot_config.get("admin_notify_chat") != chat_id:
+        bot_config["admin_notify_chat"] = chat_id
+        save_config(bot_config)
+
+
+def is_allowed_chat_context(chat, thread_id=None, user_id=None):
+    """Izinkan private chat (untuk admin & teman) atau topik khusus di grup target (khusus admin)."""
     if chat is None:
         return False
     if chat.type == "private":
         return True
+    if user_id != ADMIN_ID:
+        return False
     if ALLOWED_GROUP_ID == 0 or chat.id != ALLOWED_GROUP_ID:
         return False
     if ALLOWED_TOPIC_ID != 0 and (thread_id or 0) != ALLOWED_TOPIC_ID:
@@ -135,16 +152,22 @@ class TopicFilterMiddleware(BaseMiddleware):
         self.update_types = ["message", "callback_query"]
 
     def pre_process_message(self, message, data):
-        if not is_allowed_chat_context(message.chat, getattr(message, "message_thread_id", None)):
+        uid = message.from_user.id if message.from_user else None
+        if not is_allowed_chat_context(message.chat, getattr(message, "message_thread_id", None), uid):
             return CancelUpdate()
+        if uid == ADMIN_ID:
+            set_admin_notify_chat(message.chat.id)
 
     def post_process_message(self, message, data, exception):
         pass
 
     def pre_process_callback_query(self, call, data):
         msg = call.message
-        if not msg or not is_allowed_chat_context(msg.chat, getattr(msg, "message_thread_id", None)):
+        uid = call.from_user.id if call.from_user else None
+        if not msg or not is_allowed_chat_context(msg.chat, getattr(msg, "message_thread_id", None), uid):
             return CancelUpdate()
+        if uid == ADMIN_ID:
+            set_admin_notify_chat(msg.chat.id)
 
     def post_process_callback_query(self, call, data, exception):
         pass
@@ -155,6 +178,7 @@ bot.setup_middleware(TopicFilterMiddleware())
 user_sessions = {}
 pending_input = {}
 pending_requests = {}
+pending_channels = {}
 preview_jobs = {}
 local_queue = {}
 
@@ -542,6 +566,8 @@ def setup_bot_commands():
             BotCommand("listuser", "Daftar teman yang diizinkan"),
             BotCommand("tambahuser", "Tambah akses teman lewat ID"),
             BotCommand("hapususer", "Cabut akses teman"),
+            BotCommand("accupload", "Izinkan Auto Upload untuk user tertentu"),
+            BotCommand("cabutupload", "Cabut izin Auto Upload user"),
             BotCommand("update_bot", "Tarik kode terbaru dari GitHub & restart"),
             BotCommand("update_ytdlp", "Perbarui yt-dlp dari Telegram"),
             BotCommand("restart", "Mulai ulang bot"),
@@ -551,6 +577,8 @@ def setup_bot_commands():
         ]
         bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
         bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
+        if ALLOWED_GROUP_ID != 0:
+            bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ALLOWED_GROUP_ID))
     except Exception:
         pass
 
@@ -596,6 +624,24 @@ def is_admin_id(user_id):
 
 def is_allowed_id(user_id):
     return user_id == ADMIN_ID or str(user_id) in bot_config["allowed_users"]
+
+
+def can_auto_upload(user_id):
+    if is_admin_id(user_id):
+        return True
+    info = bot_config.get("allowed_users", {}).get(str(user_id))
+    return bool(info and info.get("auto_upload", False))
+
+
+def get_accessible_channels(user_id):
+    channels = load_channels()
+    if is_admin_id(user_id):
+        return channels
+    return {cid: ch for cid, ch in channels.items() if ch.get("owner_id") == user_id}
+
+
+def pi_key(chat_id, user_id):
+    return (chat_id, user_id)
 
 
 def safe_delete(chat_id, message_id):
@@ -737,7 +783,7 @@ def notify_cookie_revoked(err, context_label=""):
     ctx = f" ({escape_md(context_label)})" if context_label else ""
     try:
         bot.send_message(
-            ADMIN_ID,
+            get_admin_notify_chat_id(),
             f"⚠️ *Peringatan: `cookies.txt` Kedaluwarsa / Revoked*{ctx}\n\n"
             f"YouTube menolak sesi cookies saat ini:\n`{safe_err(err, 220)}`\n\n"
             f"👉 Ekspor ulang `cookies.txt` dari mode Incognito (`youtube.com/robots.txt`) lalu kirim file-nya ke chat bot.",
@@ -1201,7 +1247,7 @@ def comment_scheduler_loop():
                 if time.time() - float(bot_config.get("last_auto_backup_ts", 0)) >= 7 * 24 * 3600:
                     bot_config["last_auto_backup_ts"] = time.time()
                     save_config(bot_config)
-                    threading.Thread(target=lambda: create_and_send_backup(ADMIN_ID, is_auto=True), daemon=True).start()
+                    threading.Thread(target=lambda: create_and_send_backup(get_admin_notify_chat_id(), is_auto=True), daemon=True).start()
             items = load_pending_comments()
             if items:
                 now_utc = datetime.now(timezone.utc)
@@ -1231,7 +1277,7 @@ def comment_scheduler_loop():
                             mk.row(InlineKeyboardButton("📌 Buka Komentar di Studio", url=studio_url))
                             try:
                                 bot.send_message(
-                                    it.get("chat_id", ADMIN_ID),
+                                    it.get("chat_id") or get_admin_notify_chat_id(),
                                     f"✅ *Komentar Terjadwal Berhasil Diposting!*\n\n"
                                     f"🎬 *{escape_md(it.get('title', it['video_id']))}*\n"
                                     f"💬 `{escape_md(it['comment_text'][:120])}`\n\n"
@@ -1253,7 +1299,7 @@ def comment_scheduler_loop():
                                 to_remove.add(item_id)
                                 try:
                                     bot.send_message(
-                                        it.get("chat_id", ADMIN_ID),
+                                        it.get("chat_id") or get_admin_notify_chat_id(),
                                         f"❌ *Komentar Terjadwal Gagal (5x percobaan)*\n\n"
                                         f"🎬 Video: `{it['video_id']}`\n"
                                         f"Error: `{safe_err(e, 220)}`",
@@ -1317,8 +1363,11 @@ def build_download_markup(session, msg_id, show_back=True):
 
 
 def build_upload_markup(session, msg_id):
-    channels = load_channels()
-    ch_id = session.get("channel_id") or bot_config.get("default_channel") or next(iter(channels.keys()), "")
+    owner_id = session.get("owner_id", ADMIN_ID)
+    channels = get_accessible_channels(owner_id)
+    ch_id = session.get("channel_id")
+    if ch_id not in channels:
+        ch_id = bot_config.get("default_channel") if (is_admin_id(owner_id) and bot_config.get("default_channel") in channels) else next(iter(channels.keys()), "")
     session["channel_id"] = ch_id
     ch_title = channels[ch_id]["title"] if ch_id in channels else "Belum ada"
 
@@ -1370,7 +1419,8 @@ def build_upload_markup(session, msg_id):
 
 
 def get_upload_menu_text(session):
-    channels = load_channels()
+    owner_id = session.get("owner_id", ADMIN_ID)
+    channels = get_accessible_channels(owner_id)
     ch_id = session.get("channel_id")
     ch_label = format_channel_label(channels[ch_id]) if ch_id in channels else "⚠️ Belum ada channel (/addchannel)"
     active_title = session.get("custom_title") or (session.get("seo_data") or {}).get("title") or session.get("title", "Video")
@@ -1485,7 +1535,7 @@ def get_queue_snapshot():
         return [(qid, dict(q)) for qid, q in local_queue.items()]
 
 
-def run_in_queue(update_fn, task_fn, queue_label="Proses"):
+def run_in_queue(update_fn, task_fn, queue_label="Proses", chat_id=None):
     def wrapper():
         global active_tasks, queued_tasks
         qid = uuid.uuid4().hex[:6]
@@ -1495,22 +1545,45 @@ def run_in_queue(update_fn, task_fn, queue_label="Proses"):
             curr_active = active_tasks
             local_queue[qid] = {"label": queue_label, "status": "Menunggu antrean"}
 
+        notif_msg_id = None
         if curr_active >= MAX_CONCURRENT:
-            update_fn(f"⏳ Server sedang memproses {curr_active} tugas lain.\nAnda di antrean ke-{pos}, harap tunggu...")
-
-        task_semaphore.acquire()
-        with task_lock:
-            queued_tasks = max(0, queued_tasks - 1)
-            active_tasks += 1
-            local_queue[qid]["status"] = "Sedang berjalan"
+            if chat_id:
+                try:
+                    sent = bot.send_message(
+                        chat_id,
+                        f"⏳ *Pending — Nomor Antrean #{pos}*\n\n"
+                        f"Server sedang memproses `{curr_active}` tugas lain. "
+                        f"Notifikasi ini akan otomatis dihapus saat giliran Anda mulai diproses.",
+                        parse_mode="Markdown",
+                    )
+                    notif_msg_id = sent.message_id
+                except Exception:
+                    pass
+            update_fn(f"⏳ Pending di antrean ke-{pos}, harap tunggu...")
 
         try:
-            task_fn(qid)
-        finally:
+            task_semaphore.acquire()
+            if notif_msg_id and chat_id:
+                safe_delete(chat_id, notif_msg_id)
+                notif_msg_id = None
             with task_lock:
-                active_tasks = max(0, active_tasks - 1)
+                queued_tasks = max(0, queued_tasks - 1)
+                active_tasks += 1
+                local_queue[qid]["status"] = "Sedang berjalan"
+
+            try:
+                task_fn(qid)
+            finally:
+                with task_lock:
+                    active_tasks = max(0, active_tasks - 1)
+                    local_queue.pop(qid, None)
+                task_semaphore.release()
+        except Exception:
+            if notif_msg_id and chat_id:
+                safe_delete(chat_id, notif_msg_id)
+            with task_lock:
+                queued_tasks = max(0, queued_tasks - 1)
                 local_queue.pop(qid, None)
-            task_semaphore.release()
 
     threading.Thread(target=wrapper, daemon=True).start()
 
@@ -1524,10 +1597,11 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
         bot.send_message(chat_id, "⚠️ Sesi kedaluwarsa, silakan kirim ulang link/video.")
         return
 
-    channels = load_channels()
+    owner_id = session.get("owner_id", ADMIN_ID)
+    channels = get_accessible_channels(owner_id)
     ch_id = session.get("channel_id")
     if not ch_id or ch_id not in channels:
-        bot.send_message(chat_id, "❌ Belum ada channel YouTube terdaftar. Gunakan `/addchannel`.", parse_mode="Markdown")
+        bot.send_message(chat_id, "❌ Belum ada channel YouTube Anda yang terdaftar/disetujui. Gunakan `/addchannel`.", parse_mode="Markdown")
         return
 
     title = session["title"]
@@ -1579,6 +1653,7 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
             job_id = uuid.uuid4().hex[:8]
             preview_jobs[job_id] = {
                 "created_at": time.time(),
+                "owner_id": owner_id,
                 "work_dir": work_dir,
                 "final_video": final_video,
                 "thumb_path": thumb_path,
@@ -1625,7 +1700,7 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
             shutil.rmtree(work_dir, ignore_errors=True)
             update_status(f"❌ Gagal memproses video:\n`{safe_err(e, 300)}`", show_retry=True)
 
-    run_in_queue(update_status, job, queue_label=f"Render {title[:22]}")
+    run_in_queue(update_status, job, queue_label=f"Render {title[:22]}", chat_id=chat_id)
 
 
 def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
@@ -1794,7 +1869,7 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
             if job_data.get("source_dir_to_clean"):
                 shutil.rmtree(job_data["source_dir_to_clean"], ignore_errors=True)
 
-    run_in_queue(update_caption, upload_job, queue_label=f"Upload {job_data['title'][:22]}")
+    run_in_queue(update_caption, upload_job, queue_label=f"Upload {job_data['title'][:22]}", chat_id=chat_id)
 
 
 # ==============================================================================
@@ -2005,6 +2080,20 @@ def cmd_start(message):
         bot.reply_to(message, teks, parse_mode="Markdown")
         return
 
+    if can_auto_upload(uid):
+        my_ch = get_accessible_channels(uid)
+        bot.reply_to(
+            message,
+            "🤖 *YouTube Downloader & Auto-Uploader Bot*\n\n"
+            "• Kirim **Link YouTube** untuk *Download* atau *Auto-Upload*.\n"
+            "• Kirim langsung **Video Mentahan (hingga 2 GB)** untuk Auto-Upload.\n"
+            "• Gunakan `/addchannel` untuk menghubungkan channel YouTube Anda (menunggu ACC Admin).\n"
+            "• Gunakan `/batal` untuk membatalkan input aktif.\n\n"
+            f"📺 Channel Anda: `{len(my_ch)}` terdaftar",
+            parse_mode="Markdown",
+        )
+        return
+
     if is_allowed_id(uid):
         bot.reply_to(
             message,
@@ -2028,7 +2117,7 @@ def cmd_start(message):
         InlineKeyboardButton("❌ Tolak", callback_data=f"rej_user|{uid}|0"),
     )
     bot.send_message(
-        ADMIN_ID,
+        get_admin_notify_chat_id(),
         f"🔔 *Permintaan Akses Baru*\n\n👤 Nama: {escape_md(full_name)}\n🔗 Username: {escape_md(username)}\n🆔 ID: `{uid}`",
         parse_mode="Markdown",
         reply_markup=markup,
@@ -2045,12 +2134,14 @@ def cmd_channel(message):
 
 @bot.message_handler(commands=["addchannel"])
 def cmd_addchannel(message):
-    if not is_admin_id(message.from_user.id):
+    if not can_auto_upload(message.from_user.id):
         return
-    start_oauth_flow(message.chat.id)
+    start_oauth_flow(message.chat.id, message.from_user.id)
 
 
-def start_oauth_flow(chat_id):
+def start_oauth_flow(chat_id, owner_id=None):
+    if owner_id is None:
+        owner_id = ADMIN_ID
     if not os.path.exists(CLIENT_SECRET_FILE):
         bot.send_message(chat_id, "❌ File client_secret.json tidak ditemukan di folder bot.")
         return
@@ -2073,7 +2164,12 @@ def start_oauth_flow(chat_id):
         "Ketik /batal untuk membatalkan.",
         reply_markup=mk,
     )
-    pending_input[chat_id] = {"type": "oauth_url", "flow": flow, "prompt_msg_id": sent.message_id}
+    pending_input[pi_key(chat_id, owner_id)] = {
+        "type": "oauth_url",
+        "flow": flow,
+        "prompt_msg_id": sent.message_id,
+        "owner_id": owner_id,
+    }
 
 
 @bot.message_handler(commands=["aset"])
@@ -2199,11 +2295,63 @@ def cmd_listuser(message):
     if not users:
         bot.reply_to(message, "👥 Belum ada teman yang diizinkan.")
         return
-    lines = ["👥 *Daftar Teman (Akses Downloader):*\n"]
+    lines = ["👥 *Daftar Teman Terdaftar:*\n"]
     for uid, info in users.items():
-        lines.append(f"• {escape_md(info.get('name', 'User'))} ({escape_md(info.get('username', '-'))}) — `{uid}`")
-    lines.append("\nHapus akses dengan `/hapususer <ID>`")
+        role_badge = "🚀 Auto Upload" if info.get("auto_upload") else "📥 Downloader"
+        lines.append(f"• {escape_md(info.get('name', 'User'))} ({escape_md(info.get('username', '-'))}) — `{uid}` [{role_badge}]")
+    lines.append("\n• Beri izin upload: `/accupload <ID>`")
+    lines.append("• Cabut izin upload: `/cabutupload <ID>`")
+    lines.append("• Hapus akses: `/hapususer <ID>`")
     bot.reply_to(message, "\n".join(lines), parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["accupload"])
+def cmd_accupload(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Gunakan format: `/accupload 123456789`", parse_mode="Markdown")
+        return
+    target_id = parts[1]
+    users = bot_config["allowed_users"]
+    if target_id in users:
+        users[target_id]["auto_upload"] = True
+    else:
+        users[target_id] = {"name": "Manual", "username": "-", "auto_upload": True}
+    save_config(bot_config)
+    bot.reply_to(message, f"🚀 Izin *Auto Upload* diberikan ke ID `{target_id}`.", parse_mode="Markdown")
+    try:
+        bot.send_message(
+            int(target_id),
+            "🎉 *Selamat!* Admin telah meng-ACC fitur **Auto Upload** untuk akun Anda.\n"
+            "Gunakan `/addchannel` untuk menghubungkan channel YouTube Anda (menunggu ACC Admin), atau ketik `/start` untuk melihat panduan.",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
+
+
+@bot.message_handler(commands=["cabutupload"])
+def cmd_cabutupload(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Gunakan format: `/cabutupload 123456789`", parse_mode="Markdown")
+        return
+    target_id = parts[1]
+    users = bot_config["allowed_users"]
+    if target_id not in users:
+        bot.reply_to(message, f"⚠️ ID `{target_id}` tidak ditemukan di daftar user.", parse_mode="Markdown")
+        return
+    users[target_id]["auto_upload"] = False
+    save_config(bot_config)
+    bot.reply_to(message, f"🔒 Izin *Auto Upload* untuk ID `{target_id}` dicabut (tetap bisa Downloader).", parse_mode="Markdown")
+    try:
+        bot.send_message(int(target_id), "ℹ️ Izin **Auto Upload** Anda telah dicabut oleh Admin. Anda masih dapat menggunakan fitur Downloader.", parse_mode="Markdown")
+    except Exception:
+        pass
 
 
 @bot.message_handler(commands=["tambahuser"])
@@ -2332,7 +2480,7 @@ def cmd_autobackup(message):
         wait = bot.reply_to(message, "⏳ Menjalankan backup sekarang ke chat Admin...")
         bot_config["last_auto_backup_ts"] = time.time()
         save_config(bot_config)
-        threading.Thread(target=lambda: create_and_send_backup(ADMIN_ID, wait.message_id if message.chat.id == ADMIN_ID else None, is_auto=True), daemon=True).start()
+        threading.Thread(target=lambda: create_and_send_backup(message.chat.id, wait.message_id, is_auto=True), daemon=True).start()
     else:
         st = "✅ Aktif" if bot_config.get("auto_backup_enabled", True) else "🔕 Nonaktif"
         last_ts = float(bot_config.get("last_auto_backup_ts", 0))
@@ -2454,9 +2602,9 @@ def cmd_reset(message):
 
 @bot.message_handler(commands=["batal"])
 def cmd_cancel(message):
-    if not is_admin_id(message.from_user.id):
+    if not is_allowed_id(message.from_user.id):
         return
-    state = pending_input.pop(message.chat.id, None)
+    state = pending_input.pop(pi_key(message.chat.id, message.from_user.id), None)
     if state:
         safe_delete(message.chat.id, state.get("prompt_msg_id"))
         bot.reply_to(message, "❌ Input dibatalkan.")
@@ -2469,19 +2617,25 @@ def cmd_cancel(message):
 # ==============================================================================
 @bot.message_handler(content_types=["document", "video", "photo"])
 def handle_media(message):
-    if not is_admin_id(message.from_user.id):
+    uid = message.from_user.id
+    if not can_auto_upload(uid):
         return
     chat_id = message.chat.id
-    state = pending_input.get(chat_id)
+    pkey = pi_key(chat_id, uid)
+    state = pending_input.get(pkey)
 
-    # 1. Update cookies.txt kapan saja
+    # 1. Update cookies.txt kapan saja (Khusus Admin)
     if message.document and message.document.file_name == "cookies.txt":
+        if not is_admin_id(uid):
+            return
         download_tg_file(message.document.file_id, COOKIES_FILE)
         bot.reply_to(message, "✅ File `cookies.txt` berhasil diperbarui!", parse_mode="Markdown")
         return
 
-    # 2. Upload Aset Channel (Intro / Outro / Overlay PNG)
+    # 2. Upload Aset Channel (Intro / Outro / Overlay PNG) - Khusus Admin
     if state and state["type"] == "await_asset":
+        if not is_admin_id(uid):
+            return
         atype = state["asset_type"]
         cid = state["channel_id"]
         adir = get_channel_assets_dir(cid)
@@ -2505,7 +2659,7 @@ def handle_media(message):
 
         wait = bot.reply_to(message, f"⏳ Menyimpan aset `{atype}`...", parse_mode="Markdown")
         download_tg_file(fid, dest)
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         txt, mk = render_aset_status(cid)
         bot.edit_message_text(f"✅ Aset *{atype}* tersimpan!\n\n{txt}", chat_id, wait.message_id, parse_mode="Markdown", reply_markup=mk)
@@ -2518,7 +2672,7 @@ def handle_media(message):
             bot.reply_to(message, "❌ Kirim gambar JPG/PNG untuk thumbnail video.")
             return
         job = preview_jobs.get(state["job_id"])
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         if not job or not os.path.exists(job["work_dir"]):
             bot.reply_to(message, "⚠️ Job preview sudah kedaluwarsa.")
@@ -2534,13 +2688,15 @@ def handle_media(message):
             bot.edit_message_text(f"❌ Gagal memproses thumbnail:\n`{safe_err(e, 200)}`", chat_id, wait.message_id, parse_mode="Markdown")
         return
 
-    # 3. Upload Cover Podcast Baru (Auto-Crop 1:1)
+    # 3. Upload Cover Podcast Baru (Auto-Crop 1:1) - Khusus Admin
     if state and state["type"] == "pod_thumb":
+        if not is_admin_id(uid):
+            return
         fid = message.document.file_id if message.document else (message.photo[-1].file_id if message.photo else None)
         if not fid:
             bot.reply_to(message, "❌ Kirim gambar JPG/PNG untuk cover Podcast.")
             return
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         wait = bot.reply_to(message, "⏳ Memproses cover 1:1 & membuat Podcast di YouTube...")
 
         def worker():
@@ -2569,9 +2725,9 @@ def handle_media(message):
     if state and state["type"] == "await_seo" and message.document:
         msg_id = state["msg_id"]
         session = user_sessions.get(msg_id)
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
-        if not session:
+        if not session or (session.get("owner_id") and session["owner_id"] != uid):
             bot.reply_to(message, "⚠️ Sesi upload kedaluwarsa.")
             return
         tmp_txt = os.path.join(BASE_DIR, f"seo_{uuid.uuid4().hex[:6]}.txt")
@@ -2609,8 +2765,10 @@ def handle_media(message):
             msg_id = str(message.message_id)
             fname = getattr(vid_obj, "file_name", None) or "Video Mentahan"
             title_guess = os.path.splitext(fname)[0]
-            channels = load_channels()
-            def_ch = bot_config.get("default_channel") or next(iter(channels.keys()), "")
+            channels = get_accessible_channels(uid)
+            def_ch = (bot_config.get("default_channel") if is_admin_id(uid) else "") or next(iter(channels.keys()), "")
+            if def_ch not in channels:
+                def_ch = next(iter(channels.keys()), "")
 
             session_data = {
                 "created_at": time.time(),
@@ -2640,7 +2798,7 @@ def handle_media(message):
 # ==============================================================================
 # LINK YOUTUBE & PENDING TEXT INPUT HANDLERS
 # ==============================================================================
-@bot.message_handler(func=lambda m: m.text and ("youtube.com/" in m.text or "youtu.be/" in m.text) and m.chat.id not in pending_input)
+@bot.message_handler(func=lambda m: m.text and ("youtube.com/" in m.text or "youtu.be/" in m.text) and pi_key(m.chat.id, m.from_user.id) not in pending_input)
 def handle_youtube_link(message):
     uid = message.from_user.id
     if not is_allowed_id(uid):
@@ -2671,7 +2829,7 @@ def handle_youtube_link(message):
 def _process_single_youtube_link(message, url, msg_id):
     uid = message.from_user.id
     chat_id = message.chat.id
-    is_admin = is_admin_id(uid)
+    has_upload = can_auto_upload(uid)
     status_msg = bot.reply_to(message, "🔍 Memindai informasi video & thumbnail...")
 
     try:
@@ -2708,8 +2866,10 @@ def _process_single_youtube_link(message, url, msg_id):
                 if h not in res_map or tot > res_map[h]:
                     res_map[h] = tot
 
-        channels = load_channels()
-        def_ch = bot_config.get("default_channel") or next(iter(channels.keys()), "")
+        channels = get_accessible_channels(uid)
+        def_ch = (bot_config.get("default_channel") if is_admin_id(uid) else "") or next(iter(channels.keys()), "")
+        if def_ch not in channels:
+            def_ch = next(iter(channels.keys()), "")
         session_data = {
             "created_at": time.time(),
             "source_type": "link",
@@ -2729,7 +2889,7 @@ def _process_single_youtube_link(message, url, msg_id):
         }
         user_sessions[msg_id] = session_data
 
-        if is_admin:
+        if has_upload:
             markup = build_main_markup(msg_id)
             caption_text = f"🎬 *{escape_md(title)}*\n\n👇 Pilih tindakan yang diinginkan:"
         else:
@@ -2747,12 +2907,16 @@ def _process_single_youtube_link(message, url, msg_id):
         bot.edit_message_text(f"❌ Gagal mengambil data video:\n`{strip_ansi(e)[:300]}`", chat_id, status_msg.message_id, parse_mode="Markdown")
 
 
-@bot.message_handler(func=lambda m: m.chat.id in pending_input and m.text and not m.text.startswith("/"))
+@bot.message_handler(func=lambda m: pi_key(m.chat.id, m.from_user.id) in pending_input and m.text and not m.text.startswith("/"))
 def handle_pending_text(message):
-    if not is_admin_id(message.from_user.id):
+    uid = message.from_user.id
+    if not can_auto_upload(uid):
         return
     chat_id = message.chat.id
-    state = pending_input.get(chat_id)
+    pkey = pi_key(chat_id, uid)
+    state = pending_input.get(pkey)
+    if not state:
+        return
     text = message.text.strip()
 
     # 1. URL OAuth dari Browser HP
@@ -2767,38 +2931,79 @@ def handle_pending_text(message):
             creds = flow.credentials
             meta = fetch_channel_metadata_from_creds(creds)
             cid = meta["id"]
-            with open(os.path.join(TOKENS_DIR, f"{cid}.json"), "w", encoding="utf-8") as f:
-                f.write(creds.to_json())
-            channels = load_channels()
-            channels[cid] = meta
-            save_channels(channels)
-            get_channel_assets_dir(cid)
-            if not bot_config.get("default_channel"):
-                bot_config["default_channel"] = cid
-                save_config(bot_config)
-            pending_input.pop(chat_id, None)
+            pending_input.pop(pkey, None)
             safe_delete(chat_id, state.get("prompt_msg_id"))
-            bot.reply_to(message, f"✅ Channel berhasil ditambahkan!\n📺 *{escape_md(format_channel_label(meta))}*", parse_mode="Markdown")
+
+            if is_admin_id(uid):
+                with open(os.path.join(TOKENS_DIR, f"{cid}.json"), "w", encoding="utf-8") as f:
+                    f.write(creds.to_json())
+                channels = load_channels()
+                channels[cid] = meta
+                save_channels(channels)
+                get_channel_assets_dir(cid)
+                if not bot_config.get("default_channel"):
+                    bot_config["default_channel"] = cid
+                    save_config(bot_config)
+                bot.reply_to(message, f"✅ Channel berhasil ditambahkan!\n📺 *{escape_md(format_channel_label(meta))}*", parse_mode="Markdown")
+            else:
+                full_name = f"{message.from_user.first_name or ''} {message.from_user.last_name or ''}".strip() or "Teman"
+                username = f"@{message.from_user.username}" if message.from_user.username else "-"
+                meta["owner_id"] = uid
+                req_id = uuid.uuid4().hex[:8]
+                pending_channels[req_id] = {
+                    "creds_json": creds.to_json(),
+                    "meta": meta,
+                    "owner_id": uid,
+                    "chat_id": chat_id,
+                    "name": full_name,
+                    "username": username,
+                }
+                bot.reply_to(
+                    message,
+                    f"⏳ Channel *{escape_md(format_channel_label(meta))}* berhasil diverifikasi dan sedang **menunggu persetujuan Admin**.",
+                    parse_mode="Markdown",
+                )
+                mk_acc = InlineKeyboardMarkup()
+                mk_acc.row(
+                    InlineKeyboardButton("✅ ACC Channel", callback_data=f"acc_ch|{req_id}|0"),
+                    InlineKeyboardButton("❌ Tolak", callback_data=f"rej_ch|{req_id}|0"),
+                )
+                bot.send_message(
+                    get_admin_notify_chat_id(),
+                    f"📺 *Pengajuan Tambah Channel Baru*\n\n"
+                    f"👤 Pengaju: {escape_md(full_name)} ({escape_md(username)})\n"
+                    f"🆔 User ID: `{uid}`\n"
+                    f"📺 Channel: *{escape_md(format_channel_label(meta))}*\n"
+                    f"🆔 Channel ID: `{cid}`",
+                    parse_mode="Markdown",
+                    reply_markup=mk_acc,
+                )
         except Exception as e:
             bot.reply_to(message, f"❌ Gagal verifikasi OAuth: `{escape_md(str(e)[:250])}`", parse_mode="Markdown")
         return
 
-    # 2. Buat Podcast Baru (Judul -> Deskripsi -> Cover)
+    # 2. Buat Podcast Baru (Judul -> Deskripsi -> Cover) - Khusus Admin
     if state["type"] == "pod_title":
+        if not is_admin_id(uid):
+            return
         state["title"] = text
         state["type"] = "pod_desc"
         bot.reply_to(message, "📝 Sekarang ketik **Deskripsi Podcast**:", parse_mode="Markdown")
         return
 
     if state["type"] == "pod_desc":
+        if not is_admin_id(uid):
+            return
         state["desc"] = text
         state["type"] = "pod_thumb"
         bot.reply_to(message, "🖼 Kirim **Gambar Cover Podcast** (otomatis di-crop 1:1 oleh bot).", parse_mode="Markdown")
         return
 
-    # 3. Template Deskripsi (Global atau Per Channel)
+    # 3. Template Deskripsi (Global atau Per Channel) - Khusus Admin
     if state["type"] == "set_desc":
-        pending_input.pop(chat_id, None)
+        if not is_admin_id(uid):
+            return
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         tch = state.get("target_ch", "global")
         if text.lower() == "hapus":
@@ -2809,9 +3014,11 @@ def handle_pending_text(message):
             bot.reply_to(message, "✅ Template deskripsi berhasil disimpan!")
         return
 
-    # 4. Template Komentar Otomatis (Global atau Per Channel)
+    # 4. Template Komentar Otomatis (Global atau Per Channel) - Khusus Admin
     if state["type"] == "set_comment_tmpl":
-        pending_input.pop(chat_id, None)
+        if not is_admin_id(uid):
+            return
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         tch = state.get("target_ch", "global")
         if text.lower() == "hapus":
@@ -2826,9 +3033,9 @@ def handle_pending_text(message):
     if state["type"] == "await_seo":
         msg_id = state["msg_id"]
         session = user_sessions.get(msg_id)
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
-        if session:
+        if session and (not session.get("owner_id") or session["owner_id"] == uid):
             session["seo_data"] = parse_seo_text(text)
             session["custom_title"] = None
             edit_bot_message(chat_id, state["bot_msg_id"], state["is_photo"], session["title"], get_upload_menu_text(session), build_upload_markup(session, msg_id))
@@ -2836,22 +3043,22 @@ def handle_pending_text(message):
 
     # 6. Edit Judul
     if state["type"] == "edit_title":
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         msg_id = state["msg_id"]
         session = user_sessions.get(msg_id)
-        if session:
+        if session and (not session.get("owner_id") or session["owner_id"] == uid):
             session["custom_title"] = text[:100]
             edit_bot_message(chat_id, state["bot_msg_id"], state["is_photo"], session["title"], get_upload_menu_text(session), build_upload_markup(session, msg_id))
         return
 
     # 7. Edit Komentar Per Video di Menu Upload
     if state["type"] == "edit_comment":
-        pending_input.pop(chat_id, None)
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         msg_id = state["msg_id"]
         session = user_sessions.get(msg_id)
-        if session:
+        if session and (not session.get("owner_id") or session["owner_id"] == uid):
             session["comment_text"] = "" if text.lower() in ("hapus", "-") else text
             edit_bot_message(
                 chat_id, state["bot_msg_id"], state["is_photo"],
@@ -2859,8 +3066,10 @@ def handle_pending_text(message):
             )
         return
 
-    # 8. Input Link Video untuk /komen Manual
+    # 8. Input Link Video untuk /komen Manual - Khusus Admin
     if state["type"] == "manual_cmt_url":
+        if not is_admin_id(uid):
+            return
         vid_id = extract_video_id(text)
         if not vid_id:
             bot.reply_to(message, "❌ Link YouTube tidak valid. Kirim ulang link video atau `/batal`.", parse_mode="Markdown")
@@ -2872,7 +3081,9 @@ def handle_pending_text(message):
 
     # 9. Kirim Komentar (deteksi otomatis jika video terjadwal -> tahan hingga tayang)
     if state["type"] == "quick_cmt_text":
-        pending_input.pop(chat_id, None)
+        if not can_auto_upload(uid) or state.get("channel_id") not in get_accessible_channels(uid):
+            return
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         wait = bot.reply_to(message, "⏳ Mengecek status video & menyiapkan komentar...")
 
@@ -2927,7 +3138,9 @@ def handle_pending_text(message):
 
     # 9b. Ganti Teks Komentar Tertahan
     if state["type"] == "pcm_edit_text":
-        pending_input.pop(chat_id, None)
+        if not is_admin_id(uid):
+            return
+        pending_input.pop(pkey, None)
         safe_delete(chat_id, state.get("prompt_msg_id"))
         item_id = state["item_id"]
         fch = state.get("filter_ch", "all")
@@ -2953,7 +3166,7 @@ def handle_pending_text(message):
         if dt_utc <= datetime.now(timezone.utc) + timedelta(minutes=2):
             bot.reply_to(message, f"⚠️ Waktu tayang minimal 2 menit dari sekarang ({TZ_LABEL}).")
             return
-        sched = pending_input.pop(chat_id)
+        sched = pending_input.pop(pkey)
         safe_delete(chat_id, sched.get("prompt_msg_id"))
         start_prepare_and_preview(
             chat_id, sched["bot_msg_id"], sched["is_photo"], sched["msg_id"],
@@ -2992,8 +3205,109 @@ def handle_callback(call):
             bot.edit_message_text(f"❌ Permintaan *{escape_md(req['name'])}* (`{param}`) *DITOLAK*.", chat_id, bot_msg_id, parse_mode="Markdown")
         return
 
-    # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL, KOMENTAR & PREVIEW (ADMIN) ---
-    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "ch_health", "tmpl_pick", "sched_cancel", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch", "quick_cmt", "set_thumb", "conf_up", "canc_up"):
+    # --- PERSETUJUAN TAMBAH CHANNEL OLEH TEMAN ---
+    if action in ("acc_ch", "rej_ch"):
+        if not is_admin_id(uid):
+            return
+        req = pending_channels.pop(param, None)
+        if not req:
+            bot.answer_callback_query(call.id, "⚠️ Pengajuan channel sudah kedaluwarsa/diproses.", show_alert=True)
+            return
+        meta = req["meta"]
+        cid = meta["id"]
+        ch_lbl = format_channel_label(meta)
+        if action == "acc_ch":
+            with open(os.path.join(TOKENS_DIR, f"{cid}.json"), "w", encoding="utf-8") as f:
+                f.write(req["creds_json"])
+            channels = load_channels()
+            channels[cid] = meta
+            save_channels(channels)
+            get_channel_assets_dir(cid)
+            bot.answer_callback_query(call.id, "✅ Channel disetujui!")
+            bot.edit_message_text(
+                f"✅ Channel *{escape_md(ch_lbl)}* (`{cid}`) milik *{escape_md(req['name'])}* (`{req['owner_id']}`) *DISETUJUI*.",
+                chat_id, bot_msg_id, parse_mode="Markdown",
+            )
+            try:
+                bot.send_message(
+                    req["chat_id"],
+                    f"🎉 Channel *{escape_md(ch_lbl)}* telah **disetujui Admin** dan siap dipakai untuk Auto Upload!",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+        else:
+            bot.answer_callback_query(call.id, "❌ Channel ditolak.")
+            bot.edit_message_text(
+                f"❌ Pengajuan channel *{escape_md(ch_lbl)}* dari *{escape_md(req['name'])}* (`{req['owner_id']}`) *DITOLAK*.",
+                chat_id, bot_msg_id, parse_mode="Markdown",
+            )
+            try:
+                bot.send_message(
+                    req["chat_id"],
+                    f"❌ Pengajuan channel *{escape_md(ch_lbl)}* ditolak oleh Admin.",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+        return
+
+    # --- PREVIEW & KONFIRMASI UPLOAD (ADMIN & USER AUTO-UPLOAD) ---
+    if action in ("sched_cancel", "set_thumb", "conf_up", "canc_up"):
+        if not can_auto_upload(uid):
+            bot.answer_callback_query(call.id, "⛔ Tidak ada akses Auto Upload.")
+            return
+        if action == "sched_cancel":
+            st = pending_input.pop(pi_key(chat_id, uid), None)
+            safe_delete(chat_id, st.get("prompt_msg_id") if st else bot_msg_id)
+            bot.answer_callback_query(call.id, "Jadwal dibatalkan")
+            return
+        job = preview_jobs.get(param)
+        if not job:
+            bot.answer_callback_query(call.id, "⚠️ Job preview sudah kedaluwarsa.")
+            return
+        if job.get("owner_id") and job["owner_id"] != uid:
+            bot.answer_callback_query(call.id, "⛔ Preview ini terkunci milik user lain.", show_alert=True)
+            return
+        if action == "set_thumb":
+            bot.answer_callback_query(call.id, "🖼 Kirim gambar thumbnail 16:9")
+            sent = bot.send_message(
+                chat_id,
+                "🖼 *Ganti Thumbnail Video*\n\nKirim foto/gambar (JPG/PNG) untuk thumbnail YouTube (otomatis di-crop 16:9 `1280x720`), atau ketik `/batal`.",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {
+                "type": "preview_thumb",
+                "job_id": param,
+                "preview_msg_id": bot_msg_id,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
+        if action == "conf_up":
+            bot.answer_callback_query(call.id, "🚀 Memulai upload ke YouTube!")
+            execute_final_youtube_upload(chat_id, bot_msg_id, param)
+            return
+        if action == "canc_up":
+            j = preview_jobs.pop(param, None)
+            if j:
+                shutil.rmtree(j["work_dir"], ignore_errors=True)
+                if j.get("source_dir_to_clean"):
+                    shutil.rmtree(j["source_dir_to_clean"], ignore_errors=True)
+            bot.answer_callback_query(call.id, "❌ Dibatalkan")
+            bot.edit_message_caption("❌ Upload dibatalkan dan file sementara telah dibersihkan.", chat_id, bot_msg_id)
+            return
+
+    if action == "quick_cmt":
+        if not can_auto_upload(uid) or msg_id not in get_accessible_channels(uid):
+            bot.answer_callback_query(call.id, "⛔ Tidak ada akses ke channel ini.")
+            return
+        bot.answer_callback_query(call.id, "Ketik isi komentar")
+        sent = bot.send_message(chat_id, f"💬 Ketik isi komentar untuk video `{param}` (atau `/batal`):", parse_mode="Markdown")
+        pending_input[pi_key(chat_id, uid)] = {"type": "quick_cmt_text", "video_id": param, "channel_id": msg_id, "prompt_msg_id": sent.message_id}
+        return
+
+    # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL & KOMENTAR (ADMIN) ---
+    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "ch_health", "tmpl_pick", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch"):
         if not is_admin_id(uid):
             bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
             return
@@ -3079,16 +3393,11 @@ def handle_callback(call):
                 f"Ketik `hapus` untuk mengosongkan, atau `/batal`.",
                 parse_mode="Markdown",
             )
-            pending_input[chat_id] = {
+            pending_input[pi_key(chat_id, uid)] = {
                 "type": "set_desc" if kind == "desc" else "set_comment_tmpl",
                 "target_ch": tch,
                 "prompt_msg_id": sent.message_id,
             }
-            return
-        if action == "sched_cancel":
-            st = pending_input.pop(chat_id, None)
-            safe_delete(chat_id, st.get("prompt_msg_id") if st else bot_msg_id)
-            bot.answer_callback_query(call.id, "Jadwal dibatalkan")
             return
 
         if action == "as_back":
@@ -3106,7 +3415,7 @@ def handle_callback(call):
             bot.answer_callback_query(call.id, f"Kirim file {atype}")
             note = "\n⚠️ Wajib kirim sebagai **File/Document** (bukan Foto)!" if atype == "overlay" else ""
             sent = bot.send_message(chat_id, f"📤 Silakan kirim file **{atype.upper()}** sekarang.{note}\nKetik `/batal` untuk membatalkan.", parse_mode="Markdown")
-            pending_input[chat_id] = {"type": "await_asset", "asset_type": atype, "channel_id": cid, "prompt_msg_id": sent.message_id}
+            pending_input[pi_key(chat_id, uid)] = {"type": "await_asset", "asset_type": atype, "channel_id": cid, "prompt_msg_id": sent.message_id}
             return
         if action == "as_clr":
             adir = get_channel_assets_dir(param)
@@ -3137,7 +3446,7 @@ def handle_callback(call):
         if action == "pod_new":
             bot.answer_callback_query(call.id, "Buat Podcast Baru")
             sent = bot.send_message(chat_id, "🎙 *Buat Podcast Baru*\n\nKetik **Judul Podcast** (atau `/batal`):", parse_mode="Markdown")
-            pending_input[chat_id] = {"type": "pod_title", "channel_id": param, "prompt_msg_id": sent.message_id}
+            pending_input[pi_key(chat_id, uid)] = {"type": "pod_title", "channel_id": param, "prompt_msg_id": sent.message_id}
             return
 
         if action == "jdw":
@@ -3183,7 +3492,7 @@ def handle_callback(call):
                 f"Ketik isi komentar baru, ketik `hapus` untuk membatalkan antrean ini, atau `/batal`.",
                 parse_mode="Markdown",
             )
-            pending_input[chat_id] = {
+            pending_input[pi_key(chat_id, uid)] = {
                 "type": "pcm_edit_text",
                 "item_id": param,
                 "filter_ch": msg_id,
@@ -3194,44 +3503,7 @@ def handle_callback(call):
         if action == "cmt_ch":
             bot.answer_callback_query(call.id, "Kirim link video YouTube")
             sent = bot.send_message(chat_id, "🔗 Kirim **Link Video YouTube** yang ingin dikomentari (atau `/batal`):", parse_mode="Markdown")
-            pending_input[chat_id] = {"type": "manual_cmt_url", "channel_id": param, "prompt_msg_id": sent.message_id}
-            return
-
-        if action == "quick_cmt":
-            bot.answer_callback_query(call.id, "Ketik isi komentar")
-            sent = bot.send_message(chat_id, f"💬 Ketik isi komentar untuk video `{param}` (atau `/batal`):", parse_mode="Markdown")
-            pending_input[chat_id] = {"type": "quick_cmt_text", "video_id": param, "channel_id": msg_id, "prompt_msg_id": sent.message_id}
-            return
-
-        if action == "set_thumb":
-            if param not in preview_jobs:
-                bot.answer_callback_query(call.id, "⚠️ Job preview sudah kedaluwarsa.")
-                return
-            bot.answer_callback_query(call.id, "🖼 Kirim gambar thumbnail 16:9")
-            sent = bot.send_message(
-                chat_id,
-                "🖼 *Ganti Thumbnail Video*\n\nKirim foto/gambar (JPG/PNG) untuk thumbnail YouTube (otomatis di-crop 16:9 `1280x720`), atau ketik `/batal`.",
-                parse_mode="Markdown",
-            )
-            pending_input[chat_id] = {
-                "type": "preview_thumb",
-                "job_id": param,
-                "preview_msg_id": bot_msg_id,
-                "prompt_msg_id": sent.message_id,
-            }
-            return
-        if action == "conf_up":
-            bot.answer_callback_query(call.id, "🚀 Memulai upload ke YouTube!")
-            execute_final_youtube_upload(chat_id, bot_msg_id, param)
-            return
-        if action == "canc_up":
-            j = preview_jobs.pop(param, None)
-            if j:
-                shutil.rmtree(j["work_dir"], ignore_errors=True)
-                if j.get("source_dir_to_clean"):
-                    shutil.rmtree(j["source_dir_to_clean"], ignore_errors=True)
-            bot.answer_callback_query(call.id, "❌ Dibatalkan")
-            bot.edit_message_caption("❌ Upload dibatalkan dan file sementara telah dibersihkan.", chat_id, bot_msg_id)
+            pending_input[pi_key(chat_id, uid)] = {"type": "manual_cmt_url", "channel_id": param, "prompt_msg_id": sent.message_id}
             return
 
     # --- SESI VIDEO (DOWNLOAD & UPLOAD) ---
@@ -3244,12 +3516,16 @@ def handle_callback(call):
         bot.answer_callback_query(call.id, "⚠️ Sesi kedaluwarsa, kirim ulang link/video.")
         return
 
-    title = session["title"]
-    is_admin = is_admin_id(uid)
+    if session.get("owner_id") and session["owner_id"] != uid:
+        bot.answer_callback_query(call.id, "⛔ Sesi ini terkunci milik user lain.", show_alert=True)
+        return
 
-    admin_only = {"menu_main", "menu_up", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "edit_comment", "up_now", "up_sched", "sched_q"}
-    if action in admin_only and not is_admin:
-        bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
+    title = session["title"]
+    has_upload = can_auto_upload(uid)
+
+    upload_only = {"menu_main", "menu_up", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "edit_comment", "up_now", "up_sched", "sched_q"}
+    if action in upload_only and not has_upload:
+        bot.answer_callback_query(call.id, "⛔ Fitur Auto Upload belum di-ACC Admin.")
         return
 
     if action == "menu_main":
@@ -3259,7 +3535,7 @@ def handle_callback(call):
 
     if action == "menu_dl":
         bot.answer_callback_query(call.id, "📥 Menu Download")
-        edit_bot_message(chat_id, bot_msg_id, is_photo, title, "📥 Pilih format unduhan:", build_download_markup(session, msg_id, show_back=is_admin))
+        edit_bot_message(chat_id, bot_msg_id, is_photo, title, "📥 Pilih format unduhan:", build_download_markup(session, msg_id, show_back=has_upload))
         return
 
     if action == "menu_up":
@@ -3268,14 +3544,15 @@ def handle_callback(call):
         return
 
     if action == "cycle_ch":
-        cids = list(load_channels().keys())
+        acc_ch = get_accessible_channels(uid)
+        cids = list(acc_ch.keys())
         if len(cids) > 1:
             curr = session.get("channel_id")
             nxt = cids[(cids.index(curr) + 1) % len(cids)] if curr in cids else cids[0]
             session["channel_id"] = nxt
             session["playlist_id"] = None
             session["playlist_title"] = None
-            bot.answer_callback_query(call.id, f"📺 {load_channels()[nxt]['title']}")
+            bot.answer_callback_query(call.id, f"📺 {acc_ch[nxt]['title']}")
         else:
             bot.answer_callback_query(call.id, "Tambah channel lagi dengan /addchannel")
         edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_upload_menu_text(session), build_upload_markup(session, msg_id))
@@ -3343,7 +3620,7 @@ def handle_callback(call):
             "📄 *Upload `SEO.txt`*\n\nKirim file `.txt` (format `JUDUL: / DESKRIPSI: / TAG / KEYWORDS:`) atau paste langsung teksnya ke chat ini.\nKetik `/batal` untuk membatalkan.",
             parse_mode="Markdown",
         )
-        pending_input[chat_id] = {
+        pending_input[pi_key(chat_id, uid)] = {
             "type": "await_seo", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
             "is_photo": is_photo, "prompt_msg_id": sent.message_id,
         }
@@ -3352,7 +3629,7 @@ def handle_callback(call):
     if action == "edit_title":
         bot.answer_callback_query(call.id, "✏️ Ketik judul baru")
         sent = bot.send_message(chat_id, "✏️ Ketik judul baru (maks. 100 karakter) atau `/batal`.", parse_mode="Markdown")
-        pending_input[chat_id] = {
+        pending_input[pi_key(chat_id, uid)] = {
             "type": "edit_title", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
             "is_photo": is_photo, "prompt_msg_id": sent.message_id,
         }
@@ -3365,7 +3642,7 @@ def handle_callback(call):
             "💬 *Atur Auto-Komen Video Ini*\n\nKetik teks komentar (misalnya link download).\nKetik `-` atau `hapus` untuk menonaktifkan, atau `/batal`.",
             parse_mode="Markdown",
         )
-        pending_input[chat_id] = {
+        pending_input[pi_key(chat_id, uid)] = {
             "type": "edit_comment", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
             "is_photo": is_photo, "prompt_msg_id": sent.message_id,
         }
@@ -3399,14 +3676,14 @@ def handle_callback(call):
             parse_mode="Markdown",
             reply_markup=mk,
         )
-        pending_input[chat_id] = {
+        pending_input[pi_key(chat_id, uid)] = {
             "type": "schedule", "msg_id": msg_id, "bot_msg_id": bot_msg_id,
             "is_photo": is_photo, "prompt_msg_id": sent.message_id,
         }
         return
 
     if action == "sched_q":
-        sched = pending_input.pop(chat_id, None)
+        sched = pending_input.pop(pi_key(chat_id, uid), None)
         prompt_mid = sched.get("prompt_msg_id") if sched else bot_msg_id
         orig_bot_mid = sched["bot_msg_id"] if sched else bot_msg_id
         orig_is_photo = sched["is_photo"] if sched else is_photo
@@ -3428,7 +3705,7 @@ def handle_callback(call):
                     dt_local = (now_l + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
                 else:  # next19 / smart slot
                     ch_id = session.get("channel_id")
-                    channels = load_channels()
+                    channels = get_accessible_channels(uid)
                     busy_times = []
                     if ch_id and ch_id in channels:
                         try:
@@ -3484,7 +3761,7 @@ def handle_callback(call):
     url = session["url"]
     info = session["info"]
     safe_title = clean_filename(title) or "youtube_media"
-    current_markup = build_download_markup(session, msg_id, show_back=is_admin)
+    current_markup = build_download_markup(session, msg_id, show_back=has_upload)
 
     def update_status(text, keep_markup=True):
         edit_bot_message(chat_id, bot_msg_id, is_photo, title, text, current_markup if keep_markup else None)
@@ -3567,7 +3844,7 @@ def handle_callback(call):
     if action in ("txt", "thm"):
         threading.Thread(target=download_job, daemon=True).start()
     else:
-        run_in_queue(lambda t: update_status(t, False), download_job, queue_label=f"DL {title[:20]}")
+        run_in_queue(lambda t: update_status(t, False), download_job, queue_label=f"DL {title[:20]}", chat_id=chat_id)
 
 
 cleanup_orphan_dirs()
