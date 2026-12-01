@@ -723,11 +723,6 @@ def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
         "nocheckcertificate": True,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web", "mweb", "tv"] if need_cookies else ["android_vr", "tv", "web"]
-            }
-        },
     }
     target_cookie = cookie_path or COOKIES_FILE
     if need_cookies and os.path.exists(target_cookie):
@@ -1624,8 +1619,16 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(update_status, "📥 Mengunduh video sumber")],
                 }
-                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
-                    ydl.download([session["url"]])
+                try:
+                    with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
+                        ydl.download([session["url"]])
+                except Exception as dl_err:
+                    if not session.get("use_cookies") and os.path.exists(COOKIES_FILE) and "403" in str(dl_err):
+                        session["use_cookies"] = True
+                        with open_ydl(use_cookies=True, extra_opts=extra_opts) as ydl:
+                            ydl.download([session["url"]])
+                    else:
+                        raise
                 src_video = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
                 thumb_path = download_thumbnail_16_9(session["info"], session.get("thumb_url"), work_dir, "thumb.jpg")
             else:
