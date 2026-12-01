@@ -1761,8 +1761,24 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
 
             update_caption(f"📤 Memulai unggahan ke YouTube...\n`[░░░░░░░░░░] 0.0%`\n📦 0 MB / {size_str}")
 
+            chunk_retries = 0
+            max_chunk_retries = 8
             while response is None:
-                status, response = request.next_chunk()
+                try:
+                    status, response = request.next_chunk()
+                    chunk_retries = 0
+                except Exception as chunk_err:
+                    err_low = str(chunk_err).lower()
+                    is_transient = isinstance(chunk_err, (OSError, TimeoutError)) or any(
+                        code in err_low for code in ("500", "502", "503", "504", "429", "connection", "timed out", "reset", "abort", "broken pipe", "eof")
+                    )
+                    if not is_transient or chunk_retries >= max_chunk_retries:
+                        raise
+                    chunk_retries += 1
+                    wait_s = min(2 ** chunk_retries, 30)
+                    update_caption(f"🔄 Koneksi terputus, menyambung ulang ({chunk_retries}/{max_chunk_retries}) dalam {wait_s}d...")
+                    time.sleep(wait_s)
+                    continue
                 if status:
                     now = time.time()
                     if now - last_up >= 2.5:
