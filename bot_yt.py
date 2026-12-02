@@ -76,7 +76,7 @@ LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET))
 PT_TZ = timezone(timedelta(hours=-8))
 SESSION_TTL_SEC = 24 * 3600
 
-# Maksimal proses berat berjalan bersamaan di Redfinger
+# Maksimal proses berat berjalan bersamaan di VPS
 MAX_CONCURRENT = 2
 
 CATEGORIES = [
@@ -931,7 +931,7 @@ def get_media_info(file_path):
 def process_video_ffmpeg(main_path, out_path, mode, assets_dir):
     """
     Menggabungkan Intro -> Video Utama (+ Overlay PNG) -> Outro (1280x720 30fps Stereo 44.1kHz).
-    Audio intro/outro dibatasi 70% + fade-in/out. Preset ultrafast untuk Redfinger.
+    Audio intro/outro dibatasi 70% + fade-in/out. Preset ultrafast untuk VPS.
     Return: timestamp detik tengah video utama untuk 1 frame preview.
     """
     main_dur, main_has_audio = get_media_info(main_path)
@@ -2022,7 +2022,7 @@ def render_jadwal_text(filter_ch="all"):
                 t_c = "-"
             lines.append(f"• `{c['video_id']}` ({t_c}) — _{escape_md(c['comment_text'][:40])}_")
 
-    lines.append("\n⚙️ *Antrean Lokal (Redfinger)*")
+    lines.append("\n⚙️ *Antrean Lokal (VPS)*")
     queue_snap = get_queue_snapshot()
     if not queue_snap:
         lines.append("_(Tidak ada proses aktif)_")
@@ -2304,7 +2304,7 @@ def cmd_status(message):
     else:
         quota_txt = f"\n📈 *Estimasi Kuota YouTube ({today_pt} PT):* `0/10,000` unit (~5 upload)"
     teks = (
-        "📊 *Status Server Bot (Redfinger)*\n\n"
+        "📊 *Status Server Bot (VPS)*\n\n"
         f"💾 Penyimpanan: `{free_gb:.2f} GB` tersisa dari `{total_gb:.2f} GB` ({used_pct:.1f}%)\n"
         f"⚙️ Proses Aktif: `{active_tasks}/{MAX_CONCURRENT}` | ⏳ Antrean: `{queued_tasks}`\n"
         f"💬 Komentar Tertahan: `{pend_cmt_cnt}` antrean\n"
