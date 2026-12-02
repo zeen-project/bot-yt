@@ -573,8 +573,7 @@ def setup_bot_commands():
             BotCommand("backup", "Backup konfigurasi & token ke zip"),
             BotCommand("restore", "Pulihkan data dari restore.zip"),
             BotCommand("autobackup", "Atur auto-backup mingguan"),
-            BotCommand("setslot", "Atur jam tayang smart schedule"),
-            BotCommand("setjam", "Atur jam tayang inline upload"),
+            BotCommand("setjam", "Atur jam tayang inline & smart schedule"),
             BotCommand("listuser", "Daftar teman yang diizinkan"),
             BotCommand("tambahuser", "Tambah akses teman lewat ID"),
             BotCommand("hapususer", "Cabut akses teman"),
@@ -2585,7 +2584,7 @@ def cmd_autobackup(message):
         )
 
 
-@bot.message_handler(commands=["setslot", "setjam"])
+@bot.message_handler(commands=["setjam"])
 def cmd_setslot(message):
     if not is_admin_id(message.from_user.id):
         return
@@ -2595,7 +2594,7 @@ def cmd_setslot(message):
         bot.reply_to(
             message,
             f"⏰ *Slot Jam Tayang Inline & Smart Schedule ({TZ_LABEL}):*\n`{', '.join(curr)}`\n\n"
-            f"Untuk mengubah, ketik:\n`/setjam 17:30` atau `/setslot 12:00, 19:00`",
+            f"Untuk mengubah, ketik:\n`/setjam 17:30` atau `/setjam 12:00, 19:00`",
             parse_mode="Markdown",
         )
         return
@@ -3895,7 +3894,7 @@ def handle_callback(call):
         sent = bot.send_message(
             chat_id,
             f"📅 *Jadwalkan Tayang ({TZ_LABEL})*\n"
-            f"Slot aktif: `{'`, `'.join(slots_cfg)}` _(ubah via /setslot)_\n"
+            f"Slot aktif: `{'`, `'.join(slots_cfg)}` _(ubah via /setjam)_\n"
             f"Pilih tombol cepat di bawah, atau ketik manual `DD-MM-YYYY HH:MM` (contoh: `29-11-2026 19:00`).\n"
             f"Ketik `/batal` untuk batal.",
             parse_mode="Markdown",
