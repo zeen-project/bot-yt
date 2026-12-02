@@ -568,10 +568,10 @@ def setup_bot_commands():
             BotCommand("jadwal", "Cek jadwal tayang, antrean & komen tertahan"),
             BotCommand("komen", "Kirim komentar ke video YouTube"),
             BotCommand("setkomen", "Atur template komentar otomatis"),
-            BotCommand("status", "Cek memori Redfinger & antrean"),
+            BotCommand("status", "Cek memori VPS & antrean"),
             BotCommand("setdeskripsi", "Atur template deskripsi YouTube"),
             BotCommand("backup", "Backup konfigurasi & token ke zip"),
-            BotCommand("restore", "Pulihkan data dari restore.zip"),
+            BotCommand("restore", "Pulihkan data dari file backup .zip"),
             BotCommand("autobackup", "Atur auto-backup mingguan"),
             BotCommand("setjam", "Atur jam tayang inline & smart schedule"),
             BotCommand("listuser", "Daftar teman yang diizinkan"),
@@ -1760,7 +1760,7 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
                 "status": status_body,
             }
 
-            media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=2 * 1024 * 1024, resumable=True)
+            media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
             request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
             spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -2547,7 +2547,7 @@ def cmd_restore(message):
     pending_input[key] = {"type": "await_restore", "created_at": time.time()}
     bot.reply_to(
         message,
-        "Kirim `restore.zip` sebagai dokumen di chat pribadi ini. "
+        "Kirim file backup `.zip` (`backup_bot_yt_*.zip` atau `restore.zip`) sebagai dokumen di chat pribadi ini. "
         "Saya akan memeriksa isinya dan meminta konfirmasi sebelum menimpa file.",
     )
 
@@ -2819,7 +2819,7 @@ def handle_media(message):
             bot.reply_to(message, "🔒 Jalankan `/restore` dan kirim arsip di chat pribadi dengan bot.")
             return
         if not state or state.get("type") != "await_restore":
-            bot.reply_to(message, "Ketik `/restore` terlebih dahulu, lalu kirim `restore.zip` sebagai dokumen.")
+            bot.reply_to(message, "Ketik `/restore` terlebih dahulu, lalu kirim file backup `.zip` sebagai dokumen.")
             return
         if message.document.file_size and message.document.file_size > MAX_RESTORE_UPLOAD_BYTES:
             pending_input.pop(pkey, None)
