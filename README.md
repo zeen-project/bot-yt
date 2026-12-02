@@ -111,6 +111,7 @@ Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila aktif), maka seluruh
 - `/status` — Cek sisa penyimpanan Redfinger, estimasi kuota API harian, antrean aktif, jumlah channel, dan status API.
 - `/setdeskripsi` | `/setkomen` — Atur template deskripsi & auto-komen (Global atau Per Channel).
 - `/backup` — Unduh arsip `.zip` konfigurasi, token, dan aset bot ke Telegram.
+- `/restore` — Kirim `restore.zip`, tinjau daftar file, lalu ketik `/restore confirm` untuk memulihkan; file lain tidak dihapus dan `.env` diabaikan.
 - `/listuser` | `/tambahuser <ID>` | `/hapususer <ID>` — Kelola daftar teman akses Downloader.
 - `/update_bot` — Tarik kode terbaru dari GitHub & restart bot otomatis.
 - `/update_ytdlp` — Perbarui `yt-dlp` dan `yt-dlp-ejs` langsung dari Telegram.

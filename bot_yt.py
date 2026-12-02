@@ -26,6 +26,12 @@ from telebot.types import (
 )
 from dotenv import load_dotenv
 import yt_dlp
+from bot_restore import (
+    RestoreArchiveError,
+    apply_restore_plan,
+    discard_restore_plan,
+    prepare_restore_archive,
+)
 
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -316,10 +322,14 @@ def cleanup_orphan_dirs():
     removed = 0
     for item in os.listdir(BASE_DIR):
         p = os.path.join(BASE_DIR, item)
-        if item.startswith(("dl_", "raw_", "pod_")) and os.path.isdir(p):
+        if item.startswith(("dl_", "raw_", "pod_", ".restore_stage_", ".restore_rollback_")) and os.path.isdir(p):
             shutil.rmtree(p, ignore_errors=True)
             removed += 1
-        elif ((item.startswith("seo_") and item.endswith(".txt")) or (item.startswith("backup_bot_yt_") and item.endswith(".zip"))) and os.path.isfile(p):
+        elif (
+            (item.startswith("seo_") and item.endswith(".txt"))
+            or (item.startswith("backup_bot_yt_") and item.endswith(".zip"))
+            or (item.startswith(".restore_upload_") and item.endswith(".zip"))
+        ) and os.path.isfile(p):
             try:
                 os.remove(p)
                 removed += 1
@@ -561,8 +571,10 @@ def setup_bot_commands():
             BotCommand("status", "Cek memori Redfinger & antrean"),
             BotCommand("setdeskripsi", "Atur template deskripsi YouTube"),
             BotCommand("backup", "Backup konfigurasi & token ke zip"),
+            BotCommand("restore", "Pulihkan data dari restore.zip"),
             BotCommand("autobackup", "Atur auto-backup mingguan"),
             BotCommand("setslot", "Atur jam tayang smart schedule"),
+            BotCommand("setjam", "Atur jam tayang inline upload"),
             BotCommand("listuser", "Daftar teman yang diizinkan"),
             BotCommand("tambahuser", "Tambah akses teman lewat ID"),
             BotCommand("hapususer", "Cabut akses teman"),
@@ -721,7 +733,6 @@ def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
         "no_warnings": True,
         "noplaylist": True,
         "nocheckcertificate": True,
-        "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }
     target_cookie = cookie_path or COOKIES_FILE
@@ -2481,6 +2492,67 @@ def cmd_backup(message):
     threading.Thread(target=lambda: create_and_send_backup(message.chat.id, wait.message_id, is_auto=False), daemon=True).start()
 
 
+@bot.message_handler(commands=["restore"])
+def cmd_restore(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    if message.chat.type != "private":
+        bot.reply_to(message, "🔒 Jalankan `/restore` di chat pribadi dengan bot.")
+        return
+
+    key = pi_key(message.chat.id, message.from_user.id)
+    state = pending_input.get(key)
+    parts = (message.text or "").split(maxsplit=1)
+    action = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if action == "cancel":
+        if state and state.get("type") == "restore_processing":
+            bot.reply_to(message, "⏳ restore.zip sedang diperiksa dan belum bisa dibatalkan.")
+            return
+        state = pending_input.pop(key, None)
+        if state and state.get("plan"):
+            discard_restore_plan(state["plan"])
+        bot.reply_to(message, "🛑 Proses restore dibatalkan.")
+        return
+
+    if action == "confirm":
+        if not state or state.get("type") != "restore_confirm" or not state.get("plan"):
+            bot.reply_to(message, "Tidak ada restore yang menunggu konfirmasi. Kirim `/restore` lalu `restore.zip` terlebih dahulu.")
+            return
+        if time.time() - state.get("created_at", 0) > RESTORE_CONFIRM_TTL:
+            pending_input.pop(key, None)
+            discard_restore_plan(state["plan"])
+            bot.reply_to(message, "⏱️ Konfirmasi restore kedaluwarsa. Jalankan `/restore` lagi.")
+            return
+        pending_input.pop(key, None)
+        wait = bot.reply_to(message, "⏳ Menerapkan restore...")
+        threading.Thread(
+            target=_apply_restore_job,
+            args=(message, state["plan"], wait),
+            daemon=True,
+        ).start()
+        return
+
+    if action:
+        bot.reply_to(message, "Gunakan `/restore`, `/restore confirm`, atau `/restore cancel`.")
+        return
+    if state and state.get("type") == "restore_processing":
+        bot.reply_to(message, "⏳ restore.zip sedang diperiksa. Tunggu sebentar.")
+        return
+    if state and state.get("type") not in ("await_restore", "restore_confirm"):
+        bot.reply_to(message, "Selesaikan atau batalkan input aktif sebelum memulai restore.")
+        return
+    if state and state.get("plan"):
+        discard_restore_plan(state["plan"])
+
+    pending_input[key] = {"type": "await_restore", "created_at": time.time()}
+    bot.reply_to(
+        message,
+        "Kirim `restore.zip` sebagai dokumen di chat pribadi ini. "
+        "Saya akan memeriksa isinya dan meminta konfirmasi sebelum menimpa file.",
+    )
+
+
 @bot.message_handler(commands=["autobackup"])
 def cmd_autobackup(message):
     if not is_admin_id(message.from_user.id):
@@ -2513,7 +2585,7 @@ def cmd_autobackup(message):
         )
 
 
-@bot.message_handler(commands=["setslot"])
+@bot.message_handler(commands=["setslot", "setjam"])
 def cmd_setslot(message):
     if not is_admin_id(message.from_user.id):
         return
@@ -2522,8 +2594,8 @@ def cmd_setslot(message):
         curr = bot_config.get("schedule_slots") or ["12:00", "19:00"]
         bot.reply_to(
             message,
-            f"⏰ *Slot Jam Tayang Smart Schedule ({TZ_LABEL}):*\n`{', '.join(curr)}`\n\n"
-            f"Untuk mengubah, ketik:\n`/setslot 12:00, 19:00`",
+            f"⏰ *Slot Jam Tayang Inline & Smart Schedule ({TZ_LABEL}):*\n`{', '.join(curr)}`\n\n"
+            f"Untuk mengubah, ketik:\n`/setjam 17:30` atau `/setslot 12:00, 19:00`",
             parse_mode="Markdown",
         )
         return
@@ -2623,16 +2695,103 @@ def cmd_reset(message):
 def cmd_cancel(message):
     if not is_allowed_id(message.from_user.id):
         return
-    state = pending_input.pop(pi_key(message.chat.id, message.from_user.id), None)
+    key = pi_key(message.chat.id, message.from_user.id)
+    state = pending_input.get(key)
+    if state and state.get("type") == "restore_processing":
+        bot.reply_to(message, "⏳ restore.zip sedang diperiksa dan belum bisa dibatalkan.")
+        return
+    state = pending_input.pop(key, None)
     if state:
+        if state.get("plan"):
+            discard_restore_plan(state["plan"])
         safe_delete(message.chat.id, state.get("prompt_msg_id"))
         bot.reply_to(message, "❌ Input dibatalkan.")
     else:
         bot.reply_to(message, "ℹ️ Tidak ada input aktif.")
 
 
+MAX_RESTORE_UPLOAD_BYTES = 2 * 1024**3
+RESTORE_CONFIRM_TTL = 15 * 60
+
+
+def _prepare_restore_upload(message, pkey, status_msg):
+    upload_path = None
+    plan = None
+    try:
+        doc = message.document
+        file_size = getattr(doc, "file_size", None)
+        if file_size and file_size > MAX_RESTORE_UPLOAD_BYTES:
+            raise RestoreArchiveError("restore.zip melewati batas unggah 2 GB.")
+        fd, upload_path = tempfile.mkstemp(prefix=".restore_upload_", suffix=".zip", dir=BASE_DIR)
+        os.close(fd)
+        os.chmod(upload_path, 0o600)
+        download_tg_file(doc.file_id, upload_path)
+        if os.path.getsize(upload_path) > MAX_RESTORE_UPLOAD_BYTES:
+            raise RestoreArchiveError("restore.zip melewati batas unggah 2 GB.")
+
+        plan = prepare_restore_archive(upload_path, BASE_DIR)
+        pending_input[pkey] = {
+            "type": "restore_confirm",
+            "plan": plan,
+            "created_at": time.time(),
+        }
+        preview = "\n".join(f"• {name}" for name in plan.files[:12])
+        if len(plan.files) > 12:
+            preview += f"\n• ... dan {len(plan.files) - 12} file lainnya"
+        note = "\n.env diabaikan dan tidak dipulihkan." if plan.ignored else "\n.env tidak dipulihkan."
+        text = (
+            f"✅ Arsip valid: {len(plan.files)} file ({format_size(plan.total_bytes)}).\n"
+            f"Yang akan dipulihkan:\n{preview}\n\n"
+            "File yang tidak ada di ZIP tidak akan dihapus."
+            f"{note}\n\n"
+            "Balas `/restore confirm` untuk menerapkan atau `/restore cancel` untuk membatalkan."
+        )
+        bot.edit_message_text(text, message.chat.id, status_msg.message_id)
+    except RestoreArchiveError as exc:
+        if plan:
+            discard_restore_plan(plan)
+        pending_input.pop(pkey, None)
+        bot.edit_message_text(f"❌ restore.zip ditolak: {exc}", message.chat.id, status_msg.message_id)
+    except Exception:
+        if plan:
+            discard_restore_plan(plan)
+        pending_input.pop(pkey, None)
+        bot.edit_message_text(
+            "❌ Gagal membaca restore.zip dari Telegram. File yang ada belum diubah.",
+            message.chat.id,
+            status_msg.message_id,
+        )
+    finally:
+        if upload_path and os.path.exists(upload_path):
+            try:
+                os.remove(upload_path)
+            except OSError:
+                pass
+
+
+def _apply_restore_job(message, plan, status_msg):
+    try:
+        restored_count = apply_restore_plan(plan, BASE_DIR)
+        bot.edit_message_text(
+            f"✅ Restore selesai: {restored_count} file dipulihkan. File yang tidak ada di ZIP tetap dibiarkan.",
+            message.chat.id,
+            status_msg.message_id,
+        )
+        restart_bot_process()
+    except RestoreArchiveError as exc:
+        bot.edit_message_text(f"❌ Restore gagal: {exc}", message.chat.id, status_msg.message_id)
+    except Exception:
+        bot.edit_message_text(
+            "❌ Restore gagal. Periksa log server; file sebelumnya dipulihkan sebisa mungkin.",
+            message.chat.id,
+            status_msg.message_id,
+        )
+    finally:
+        discard_restore_plan(plan)
+
+
 # ==============================================================================
-# MEDIA HANDLER (COOKIES, ASET, COVER PODCAST, SEO.TXT, VIDEO MENTAHAN <=2GB)
+# MEDIA HANDLER (COOKIES, RESTORE ZIP, ASET, COVER PODCAST, SEO.TXT, VIDEO MENTAHAN <=2GB)
 # ==============================================================================
 @bot.message_handler(content_types=["document", "video", "photo"])
 def handle_media(message):
@@ -2643,11 +2802,45 @@ def handle_media(message):
     pkey = pi_key(chat_id, uid)
     state = pending_input.get(pkey)
 
+    # 0. Restore arsip hanya untuk admin di private chat (mendukung restore.zip & backup_bot_yt_*.zip).
+    doc_name_low = (message.document.file_name or "").lower() if message.document else ""
+    is_restore_zip = bool(
+        message.document
+        and doc_name_low.endswith(".zip")
+        and (
+            doc_name_low == "restore.zip"
+            or doc_name_low.startswith("backup_bot_yt_")
+            or (state and state.get("type") == "await_restore")
+        )
+    )
+    if is_restore_zip:
+        if not is_admin_id(uid):
+            return
+        if message.chat.type != "private":
+            bot.reply_to(message, "🔒 Jalankan `/restore` dan kirim arsip di chat pribadi dengan bot.")
+            return
+        if not state or state.get("type") != "await_restore":
+            bot.reply_to(message, "Ketik `/restore` terlebih dahulu, lalu kirim `restore.zip` sebagai dokumen.")
+            return
+        if message.document.file_size and message.document.file_size > MAX_RESTORE_UPLOAD_BYTES:
+            pending_input.pop(pkey, None)
+            bot.reply_to(message, "❌ `restore.zip` melewati batas unggah 2 GB.")
+            return
+        pending_input[pkey] = {"type": "restore_processing", "created_at": time.time()}
+        wait = bot.reply_to(message, "⏳ Memeriksa dan menyiapkan restore.zip...")
+        threading.Thread(
+            target=_prepare_restore_upload,
+            args=(message, pkey, wait),
+            daemon=True,
+        ).start()
+        return
+
     # 1. Update cookies.txt kapan saja (Khusus Admin)
     if message.document and message.document.file_name == "cookies.txt":
         if not is_admin_id(uid):
             return
         download_tg_file(message.document.file_id, COOKIES_FILE)
+        os.chmod(COOKIES_FILE, 0o600)
         bot.reply_to(message, "✅ File `cookies.txt` berhasil diperbarui!", parse_mode="Markdown")
         return
 
