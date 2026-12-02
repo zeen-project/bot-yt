@@ -207,6 +207,7 @@ def load_config():
         "desc_template": "",
         "comment_template": "",
         "channel_templates": {},
+        "oauth_clients": {},
         "default_category": "20",
         "default_channel": "",
         "auto_backup_enabled": True,
@@ -222,6 +223,8 @@ def load_config():
             pass
     if not isinstance(default_cfg.get("channel_templates"), dict):
         default_cfg["channel_templates"] = {}
+    if not isinstance(default_cfg.get("oauth_clients"), dict):
+        default_cfg["oauth_clients"] = {}
     return default_cfg
 
 
@@ -257,11 +260,50 @@ def render_template_vars(text, title="", channel_id=""):
     )
 
 
+def _client_id_to_proj_key(client_id):
+    if not client_id:
+        return "default"
+    return client_id.split("-")[0][:12] or client_id[:12]
+
+
+def _parse_oauth_secret_data(data):
+    if not isinstance(data, dict):
+        raise ValueError("Format JSON OAuth tidak valid (harus berupa object).")
+    for sec in ("installed", "web"):
+        block = data.get(sec)
+        if isinstance(block, dict):
+            cid = str(block.get("client_id") or "").strip()
+            csec = str(block.get("client_secret") or "").strip()
+            if cid and csec:
+                return {
+                    "section": sec,
+                    "client_id": cid,
+                    "client_secret": csec,
+                    "project_id": str(block.get("project_id") or "").strip(),
+                }
+    raise ValueError("File JSON bukan kredensial OAuth Google yang valid (installed/web client_id & client_secret tidak ditemukan).")
+
+
+def _list_client_secret_files():
+    if not os.path.isdir(BASE_DIR):
+        return []
+    files = [
+        fn for fn in os.listdir(BASE_DIR)
+        if fn.startswith("client_secret") and fn.endswith(".json")
+        and os.path.isfile(os.path.join(BASE_DIR, fn))
+    ]
+    files.sort(key=lambda fn: (0 if fn == "client_secret.json" else 1, fn))
+    return files
+
+
 def get_channel_client_key(channel_id):
     """Identifikasi project Google Console dari client_id di token channel."""
     client_id = ""
     token_path = os.path.join(TOKENS_DIR, f"{channel_id}.json") if channel_id else ""
-    for fp in (token_path, CLIENT_SECRET_FILE):
+    candidates = [token_path, CLIENT_SECRET_FILE] + [
+        os.path.join(BASE_DIR, fn) for fn in _list_client_secret_files() if fn != "client_secret.json"
+    ]
+    for fp in candidates:
         if fp and os.path.exists(fp):
             try:
                 with open(fp, "r", encoding="utf-8") as f:
@@ -277,9 +319,222 @@ def get_channel_client_key(channel_id):
                     break
             except Exception:
                 pass
-    if not client_id:
-        return "default"
-    return client_id.split("-")[0][:12] or client_id[:12]
+    return _client_id_to_proj_key(client_id)
+
+
+def sync_oauth_clients(save_if_changed=True):
+    """Sinkronkan file client_secret*.json di BASE_DIR dengan bot_config['oauth_clients']."""
+    clients = bot_config.setdefault("oauth_clients", {})
+    changed = False
+
+    # Normalisasi entri yang sudah ada
+    for ok, entry in list(clients.items()):
+        if not isinstance(entry, dict):
+            clients.pop(ok, None)
+            changed = True
+            continue
+        if "enabled" not in entry:
+            entry["enabled"] = True
+            changed = True
+        try:
+            max_ch = max(0, int(entry.get("max_channels", 0) or 0))
+        except (TypeError, ValueError):
+            max_ch = 0
+        if entry.get("max_channels") != max_ch:
+            entry["max_channels"] = max_ch
+            changed = True
+
+    for fn in _list_client_secret_files():
+        fp = os.path.join(BASE_DIR, fn)
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            info = _parse_oauth_secret_data(data)
+        except Exception:
+            continue
+
+        cid = info["client_id"]
+        pid = info["project_id"]
+
+        matched_key = None
+        for ok, entry in clients.items():
+            if entry.get("client_id") == cid or entry.get("file") == fn:
+                matched_key = ok
+                break
+
+        if matched_key is not None:
+            entry = clients[matched_key]
+            if not entry.get("file") or not os.path.exists(os.path.join(BASE_DIR, entry.get("file", ""))):
+                entry["file"] = fn
+                changed = True
+            if entry.get("client_id") != cid:
+                entry["client_id"] = cid
+                changed = True
+            if pid and not entry.get("project_id"):
+                entry["project_id"] = pid
+                changed = True
+            if not entry.get("label"):
+                entry["label"] = pid or ("OAuth Utama" if fn == "client_secret.json" else f"OAuth {matched_key}")
+                changed = True
+        else:
+            base_key = re.sub(r"[^A-Za-z0-9_-]", "", _client_id_to_proj_key(cid)) or "oauth"
+            new_key = base_key
+            idx = 2
+            while new_key in clients:
+                new_key = f"{base_key}_{idx}"
+                idx += 1
+            default_label = pid or ("OAuth Utama" if fn == "client_secret.json" and not clients else f"OAuth {len(clients) + 1}")
+            clients[new_key] = {
+                "label": default_label,
+                "file": fn,
+                "client_id": cid,
+                "project_id": pid,
+                "max_channels": 0,
+                "enabled": True,
+            }
+            changed = True
+
+    if changed and save_if_changed:
+        save_config(bot_config)
+    return clients
+
+
+def register_oauth_client_from_json_bytes(raw_bytes):
+    """Validasi dan simpan file client_secret*.json baru/pembaruan ke konfigurasi OAuth."""
+    try:
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("File bukan JSON yang valid.") from exc
+
+    info = _parse_oauth_secret_data(data)
+    cid = info["client_id"]
+    pid = info["project_id"]
+    clients = sync_oauth_clients(save_if_changed=False)
+
+    for ok, entry in clients.items():
+        if entry.get("client_id") == cid:
+            fname = entry.get("file") or f"client_secret_{ok}.json"
+            dest = os.path.join(BASE_DIR, fname)
+            with open(dest, "wb") as f:
+                f.write(raw_bytes)
+            os.chmod(dest, 0o600)
+            entry["file"] = fname
+            if pid:
+                entry["project_id"] = pid
+            save_config(bot_config)
+            return ok, entry, False
+
+    base_key = re.sub(r"[^A-Za-z0-9_-]", "", _client_id_to_proj_key(cid)) or "oauth"
+    new_key = base_key
+    idx = 2
+    while new_key in clients:
+        new_key = f"{base_key}_{idx}"
+        idx += 1
+
+    fname = "client_secret.json" if not os.path.exists(CLIENT_SECRET_FILE) else f"client_secret_{new_key}.json"
+    dest = os.path.join(BASE_DIR, fname)
+    with open(dest, "wb") as f:
+        f.write(raw_bytes)
+    os.chmod(dest, 0o600)
+
+    clients[new_key] = {
+        "label": pid or f"OAuth {len(clients) + 1}",
+        "file": fname,
+        "client_id": cid,
+        "project_id": pid,
+        "max_channels": 0,
+        "enabled": True,
+    }
+    save_config(bot_config)
+    return new_key, clients[new_key], True
+
+
+def get_oauth_secret_path(oauth_key):
+    clients = bot_config.get("oauth_clients", {})
+    entry = clients.get(oauth_key)
+    if not entry:
+        return None
+    fname = entry.get("file", "")
+    if not fname:
+        return None
+    fp = os.path.join(BASE_DIR, fname)
+    return fp if os.path.isfile(fp) else None
+
+
+def get_oauth_usage_map(clients=None):
+    """Kelompokkan channel terhubung berdasarkan OAuth client yang dipakai tokennya."""
+    if clients is None:
+        clients = bot_config.get("oauth_clients", {})
+    usage = {ok: [] for ok in clients}
+    channels = load_channels()
+    for cid, ch in channels.items():
+        token_path = os.path.join(TOKENS_DIR, f"{cid}.json")
+        token_cid = ""
+        if os.path.exists(token_path):
+            try:
+                with open(token_path, "r", encoding="utf-8") as f:
+                    tdata = json.load(f)
+                token_cid = str(tdata.get("client_id") or "").strip()
+            except Exception:
+                token_cid = ""
+        matched = None
+        if token_cid:
+            for ok, entry in clients.items():
+                if entry.get("client_id") == token_cid:
+                    matched = ok
+                    break
+            if matched is None:
+                tpk = _client_id_to_proj_key(token_cid)
+                for ok, entry in clients.items():
+                    if _client_id_to_proj_key(entry.get("client_id", "")) == tpk:
+                        matched = ok
+                        break
+        elif len(clients) == 1:
+            matched = next(iter(clients.keys()))
+        if matched is not None:
+            usage.setdefault(matched, []).append({"id": cid, **ch})
+    return usage
+
+
+def can_use_oauth_for_channel(oauth_key, channel_id=None):
+    """Cek apakah OAuth aktif, file ada, dan belum mencapai batas maksimal channel."""
+    clients = bot_config.get("oauth_clients", {})
+    entry = clients.get(oauth_key)
+    if not entry:
+        return False, "missing", 0, 0
+    if not get_oauth_secret_path(oauth_key):
+        return False, "file_missing", 0, int(entry.get("max_channels", 0) or 0)
+    usage = get_oauth_usage_map(clients)
+    used_list = usage.get(oauth_key, [])
+    used_cids = {c["id"] for c in used_list}
+    used_cnt = len(used_list)
+    max_ch = int(entry.get("max_channels", 0) or 0)
+    if not entry.get("enabled", True):
+        return False, "disabled", used_cnt, max_ch
+    if channel_id and channel_id in used_cids:
+        return True, "reauth", used_cnt, max_ch
+    if max_ch > 0 and used_cnt >= max_ch:
+        return False, "full", used_cnt, max_ch
+    return True, "ok", used_cnt, max_ch
+
+
+def pick_auto_oauth_key():
+    """Pilih otomatis OAuth aktif yang belum penuh (prioritas channel & kuota paling sedikit)."""
+    clients = sync_oauth_clients()
+    usage = get_oauth_usage_map(clients)
+    _, quota_map = get_quota_summary()
+    candidates = []
+    for ok, entry in clients.items():
+        allowed, _, used_cnt, _ = can_use_oauth_for_channel(ok)
+        if not allowed:
+            continue
+        pk = _client_id_to_proj_key(entry.get("client_id", ""))
+        q_used = int(quota_map.get(pk, 0))
+        candidates.append((used_cnt, q_used, ok))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][2]
 
 
 def record_quota_usage(channel_id, units):
@@ -548,6 +803,7 @@ def migrate_legacy_token():
 
 bot_config = load_config()
 migrate_legacy_token()
+sync_oauth_clients()
 
 
 # ==============================================================================
@@ -563,6 +819,7 @@ def setup_bot_commands():
             BotCommand("start", "Mulai bot & lihat panduan"),
             BotCommand("channel", "Kelola multi-channel YouTube"),
             BotCommand("addchannel", "Tambah channel via Browser HP"),
+            BotCommand("0auth", "Kelola multi-OAuth & limit channel"),
             BotCommand("aset", "Kelola Intro, Outro & Overlay PNG"),
             BotCommand("podcast", "Kelola & buat Podcast YouTube"),
             BotCommand("jadwal", "Cek jadwal tayang, antrean & komen tertahan"),
@@ -590,8 +847,8 @@ def setup_bot_commands():
         bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ADMIN_ID))
         if ALLOWED_GROUP_ID != 0:
             bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(ALLOWED_GROUP_ID))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ Gagal mendaftarkan daftar command bot: {e}")
 
 
 def restart_bot_process():
@@ -725,6 +982,44 @@ def make_bar(percent, length=10):
     return "▓" * filled + "░" * (length - filled)
 
 
+def normalize_cookie_file(cookie_path):
+    """Convert a raw Cookie header to a Netscape file in the temporary copy."""
+    with open(cookie_path, "r", encoding="utf-8-sig") as cookie_file:
+        contents = cookie_file.read()
+
+    stripped = contents.lstrip()
+    if stripped.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+        return
+
+    raw_header = contents.strip()
+    if raw_header[:7].lower() == "cookie:":
+        raw_header = raw_header[7:].strip()
+    if not raw_header or "\n" in raw_header or "\r" in raw_header:
+        raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
+
+    cookies = []
+    for item in raw_header.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        name, separator, value = item.partition("=")
+        if (
+            not separator
+            or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+            or any(char in value for char in "\t\r\n")
+        ):
+            raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
+        cookies.append((name, value))
+
+    if not cookies:
+        raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
+
+    with open(cookie_path, "w", encoding="utf-8", newline="\n") as cookie_file:
+        cookie_file.write("# Netscape HTTP Cookie File\n")
+        for name, value in cookies:
+            cookie_file.write(f".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n")
+
+
 def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
     need_cookies = bool(ck if ck is not None else use_cookies)
     o = {
@@ -744,11 +1039,12 @@ def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
 def open_ydl(use_cookies=False, extra_opts=None):
     """Open YoutubeDL using a temporary copy of cookies.txt so yt-dlp never overwrites the original."""
     tmp_cookie = None
-    if use_cookies and os.path.exists(COOKIES_FILE):
-        fd, tmp_cookie = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
-        os.close(fd)
-        shutil.copyfile(COOKIES_FILE, tmp_cookie)
     try:
+        if use_cookies and os.path.exists(COOKIES_FILE):
+            fd, tmp_cookie = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
+            os.close(fd)
+            shutil.copyfile(COOKIES_FILE, tmp_cookie)
+            normalize_cookie_file(tmp_cookie)
         opts = get_ydl_base_opts(use_cookies=use_cookies, cookie_path=tmp_cookie)
         if extra_opts:
             opts.update(extra_opts)
@@ -760,6 +1056,32 @@ def open_ydl(use_cookies=False, extra_opts=None):
                 os.remove(tmp_cookie)
             except OSError:
                 pass
+
+
+def download_with_cookie_fallback(
+    url, extra_opts, use_cookies=False, chat_id=None, context_label="unduhan", on_cookie_retry=None
+):
+    """Retry media download with cookies only for authentication/403 failures."""
+    try:
+        with open_ydl(use_cookies=use_cookies, extra_opts=extra_opts) as ydl:
+            ydl.download([url])
+    except Exception as err:
+        if not should_fallback_to_cookies(err):
+            raise
+        if use_cookies or not os.path.exists(COOKIES_FILE):
+            if chat_id is not None:
+                notify_cookie_import_needed(chat_id, err, context_label)
+            raise
+        if on_cookie_retry:
+            on_cookie_retry()
+        try:
+            with open_ydl(use_cookies=True, extra_opts=extra_opts) as ydl:
+                ydl.download([url])
+        except Exception as cookie_err:
+            if chat_id is not None and (is_http_403_error(err) or should_fallback_to_cookies(cookie_err)):
+                notice_err = cookie_err if should_fallback_to_cookies(cookie_err) else err
+                notify_cookie_import_needed(chat_id, notice_err, context_label)
+            raise
 
 
 _last_cookie_alert_ts = 0
@@ -777,6 +1099,60 @@ def is_cookie_auth_error(err):
     return any(m in msg for m in markers)
 
 
+def is_http_403_error(err):
+    if getattr(err, "status_code", None) == 403:
+        return True
+    return bool(re.search(r"(?<!\d)403(?!\d)", str(err)))
+
+
+def should_fallback_to_cookies(err):
+    return is_http_403_error(err) or is_cookie_auth_error(err)
+
+
+def cookie_import_notice(context_label="", err=None):
+    action = f" saat {context_label}" if context_label else ""
+    reason = "HTTP 403" if err is not None and is_http_403_error(err) else "perlu login/verifikasi"
+    return (
+        f"⚠️ YouTube menolak akses video{action} ({reason}).\n"
+        "Kirim file bernama cookies.txt sebagai Dokumen/File di chat pribadi bot "
+        "(jangan sebagai foto), tunggu konfirmasi file diperbarui, lalu kirim ulang link.\n"
+        "Jangan kirim isi cookies sebagai teks. Cookies baru belum tentu membuka video yang aksesnya dibatasi."
+    )
+
+
+def notify_cookie_import_needed(chat_id, err, context_label=""):
+    try:
+        bot.send_message(chat_id, cookie_import_notice(context_label, err))
+    except Exception:
+        pass
+
+
+def extract_info_with_cookie_fallback(url, chat_id=None):
+    try:
+        with open_ydl(use_cookies=False) as ydl:
+            return ydl.extract_info(url, download=False), False
+    except Exception as err:
+        if not should_fallback_to_cookies(err):
+            raise
+        if not os.path.exists(COOKIES_FILE):
+            if chat_id is not None and is_http_403_error(err):
+                notify_cookie_import_needed(chat_id, err, "memindai link")
+            elif is_cookie_auth_error(err):
+                notify_cookie_revoked(err, "Scan Link")
+            raise
+
+        try:
+            with open_ydl(use_cookies=True) as ydl:
+                return ydl.extract_info(url, download=False), True
+        except Exception as cookie_err:
+            if chat_id is not None and (is_http_403_error(err) or is_http_403_error(cookie_err)):
+                notice_err = cookie_err if is_http_403_error(cookie_err) else err
+                notify_cookie_import_needed(chat_id, notice_err, "memindai link")
+            elif is_cookie_auth_error(cookie_err):
+                notify_cookie_revoked(cookie_err, "Scan Link")
+            raise
+
+
 def notify_cookie_revoked(err, context_label=""):
     global _last_cookie_alert_ts
     if not is_cookie_auth_error(err):
@@ -791,7 +1167,8 @@ def notify_cookie_revoked(err, context_label=""):
             get_admin_notify_chat_id(),
             f"⚠️ *Peringatan: `cookies.txt` Kedaluwarsa / Revoked*{ctx}\n\n"
             f"YouTube menolak sesi cookies saat ini:\n`{safe_err(err, 220)}`\n\n"
-            f"👉 Ekspor ulang `cookies.txt` dari mode Incognito (`youtube.com/robots.txt`) lalu kirim file-nya ke chat bot.",
+            f"👉 Ekspor ulang `cookies.txt`, lalu kirim sebagai Dokumen/File di chat pribadi bot (jangan sebagai foto). "
+            f"Setelah bot mengonfirmasi file diperbarui, kirim ulang link videonya.",
             parse_mode="Markdown",
         )
     except Exception:
@@ -1629,16 +2006,14 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(update_status, "📥 Mengunduh video sumber")],
                 }
-                try:
-                    with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
-                        ydl.download([session["url"]])
-                except Exception as dl_err:
-                    if not session.get("use_cookies") and os.path.exists(COOKIES_FILE) and "403" in str(dl_err):
-                        session["use_cookies"] = True
-                        with open_ydl(use_cookies=True, extra_opts=extra_opts) as ydl:
-                            ydl.download([session["url"]])
-                    else:
-                        raise
+                download_with_cookie_fallback(
+                    session["url"],
+                    extra_opts,
+                    session.get("use_cookies", False),
+                    chat_id=chat_id,
+                    context_label="unduh video sumber",
+                    on_cookie_retry=lambda: session.__setitem__("use_cookies", True),
+                )
                 src_video = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
                 thumb_path = download_thumbnail_16_9(session["info"], session.get("thumb_url"), work_dir, "thumb.jpg")
             else:
@@ -1927,6 +2302,141 @@ def render_channel_menu():
     return "\n".join(lines), mk
 
 
+def _format_oauth_limit(max_ch):
+    return f"{max_ch} ch" if max_ch and max_ch > 0 else "∞"
+
+
+def render_oauth_menu():
+    clients = sync_oauth_clients()
+    usage = get_oauth_usage_map(clients)
+    today_pt, quota_map = get_quota_summary()
+    lines = ["🔑 *Kelola Multi-OAuth Google*\n"]
+    mk = InlineKeyboardMarkup()
+    if not clients:
+        lines.append("_(Belum ada file client\\_secret OAuth terdaftar)_")
+        lines.append("\nTap tombol *➕ Tambah OAuth* di bawah lalu kirim file `client_secret*.json` dari Google Cloud Console.")
+    else:
+        for ok, entry in clients.items():
+            label = entry.get("label") or ok
+            enabled = entry.get("enabled", True)
+            max_ch = int(entry.get("max_channels", 0) or 0)
+            used_chs = usage.get(ok, [])
+            used_cnt = len(used_chs)
+            file_ok = bool(get_oauth_secret_path(ok))
+            pk = _client_id_to_proj_key(entry.get("client_id", ""))
+            q_used = int(quota_map.get(pk, 0))
+            if not file_ok:
+                badge = "⚠️ File Hilang"
+            elif not enabled:
+                badge = "⏸ Nonaktif"
+            elif max_ch > 0 and used_cnt >= max_ch:
+                badge = "⛔ PENUH"
+            else:
+                badge = "✅ Aktif"
+            lim_txt = f"{used_cnt}/{max_ch}" if max_ch > 0 else f"{used_cnt}/∞"
+            lines.append(
+                f"• *{escape_md(label)}* (`{pk}`) — {badge}\n"
+                f"  📺 Slot: `{lim_txt}` | 📈 Kuota ({today_pt} PT): `{q_used:,}/10,000`\n"
+                f"  📄 File: `{escape_md(entry.get('file', '-'))}`"
+            )
+            if used_chs:
+                ch_names = ", ".join(escape_md(c.get("title", c["id"])) for c in used_chs[:5])
+                if len(used_chs) > 5:
+                    ch_names += f", +{len(used_chs) - 5} lagi"
+                lines.append(f"  └ Channel: _{ch_names}_")
+            mk.row(
+                InlineKeyboardButton(
+                    f"⚙️ {label[:18]} ({lim_txt})",
+                    callback_data=f"oa_view|{ok}|0",
+                )
+            )
+    mk.row(InlineKeyboardButton("➕ Tambah OAuth (.json)", callback_data="oa_add|0|0"))
+    return "\n".join(lines), mk
+
+
+def render_oauth_detail(oauth_key):
+    clients = sync_oauth_clients()
+    entry = clients.get(oauth_key)
+    if not entry:
+        return "❌ OAuth tidak ditemukan.", InlineKeyboardMarkup()
+    usage = get_oauth_usage_map(clients)
+    used_chs = usage.get(oauth_key, [])
+    used_cnt = len(used_chs)
+    max_ch = int(entry.get("max_channels", 0) or 0)
+    enabled = entry.get("enabled", True)
+    file_ok = bool(get_oauth_secret_path(oauth_key))
+    pk = _client_id_to_proj_key(entry.get("client_id", ""))
+    today_pt, quota_map = get_quota_summary()
+    q_used = int(quota_map.get(pk, 0))
+
+    if not file_ok:
+        st_txt = "⚠️ File JSON tidak ditemukan"
+    elif not enabled:
+        st_txt = "⏸ Nonaktif"
+    elif max_ch > 0 and used_cnt >= max_ch:
+        st_txt = "⛔ PENUH (terblokir untuk channel baru)"
+    else:
+        st_txt = "✅ Aktif"
+
+    lim_label = f"{max_ch} channel" if max_ch > 0 else "Unlimited (tanpa batas)"
+    lines = [
+        f"🔑 *Detail OAuth — {escape_md(entry.get('label') or oauth_key)}*\n",
+        f"• Status: {st_txt}",
+        f"• Project Key: `{pk}`",
+        f"• File: `{escape_md(entry.get('file', '-'))}`",
+        f"• Slot Channel: `{used_cnt}` terpakai / `{lim_label}`",
+        f"• Kuota ({today_pt} PT): `{q_used:,}/10,000` unit",
+    ]
+    if used_chs:
+        lines.append("\n*Channel Terhubung:*")
+        for c in used_chs:
+            lines.append(f"  • {escape_md(format_channel_label(c))}")
+
+    mk = InlineKeyboardMarkup()
+    mk.row(
+        InlineKeyboardButton("🔢 Set Limit Channel", callback_data=f"oa_limm|{oauth_key}|0"),
+        InlineKeyboardButton("✏️ Ubah Label", callback_data=f"oa_lbl|{oauth_key}|0"),
+    )
+    tog_lbl = "⏸ Nonaktifkan" if enabled else "▶️ Aktifkan"
+    mk.row(
+        InlineKeyboardButton(tog_lbl, callback_data=f"oa_tog|{oauth_key}|0"),
+        InlineKeyboardButton("🗑 Hapus OAuth", callback_data=f"oa_dela|{oauth_key}|0"),
+    )
+    mk.row(InlineKeyboardButton("⬅️ Kembali ke /0auth", callback_data="oa_list|0|0"))
+    return "\n".join(lines), mk
+
+
+def render_oauth_limit_menu(oauth_key):
+    clients = sync_oauth_clients()
+    entry = clients.get(oauth_key)
+    if not entry:
+        return "❌ OAuth tidak ditemukan.", InlineKeyboardMarkup()
+    usage = get_oauth_usage_map(clients)
+    used_cnt = len(usage.get(oauth_key, []))
+    max_ch = int(entry.get("max_channels", 0) or 0)
+    lim_label = f"{max_ch} channel" if max_ch > 0 else "Unlimited"
+    text = (
+        f"🔢 *Atur Limit Channel — {escape_md(entry.get('label') or oauth_key)}*\n\n"
+        f"Terpakai saat ini: `{used_cnt}` channel\n"
+        f"Limit saat ini: `{lim_label}`\n\n"
+        f"Pilih batas maksimal channel untuk akun OAuth ini (jika penuh, tidak bisa dipaksa tambah channel baru):"
+    )
+    mk = InlineKeyboardMarkup()
+    mk.row(
+        InlineKeyboardButton("1", callback_data=f"oa_lim|{oauth_key}|1"),
+        InlineKeyboardButton("2", callback_data=f"oa_lim|{oauth_key}|2"),
+        InlineKeyboardButton("3", callback_data=f"oa_lim|{oauth_key}|3"),
+        InlineKeyboardButton("5", callback_data=f"oa_lim|{oauth_key}|5"),
+        InlineKeyboardButton("10", callback_data=f"oa_lim|{oauth_key}|10"),
+    )
+    mk.row(
+        InlineKeyboardButton("♾️ Unlimited (0)", callback_data=f"oa_lim|{oauth_key}|0"),
+        InlineKeyboardButton("✏️ Angka Custom", callback_data=f"oa_limc|{oauth_key}|0"),
+    )
+    mk.row(InlineKeyboardButton("⬅️ Kembali", callback_data=f"oa_view|{oauth_key}|0"))
+    return text, mk
+
+
 def render_aset_channel_picker():
     channels = load_channels()
     mk = InlineKeyboardMarkup()
@@ -2098,7 +2608,7 @@ def cmd_start(message):
             "• Kirim langsung **Video Mentahan (hingga 2 GB)** untuk Auto-Edit & Upload.\n"
             "• Kirim `cookies.txt` kapan saja untuk memperbarui sesi unduhan.\n\n"
             "*Menu Utama:*\n"
-            "• `/channel` | `/addchannel` — Multi-Channel OAuth (Browser HP)\n"
+            "• `/channel` | `/addchannel` | `/0auth` — Multi-Channel & Multi-OAuth\n"
             "• `/aset` — Kelola Intro, Outro & Overlay PNG per channel\n"
             "• `/podcast` — Kelola & buat Podcast YouTube (auto-crop 1:1)\n"
             "• `/jadwal` — Cek jadwal tayang, antrean & komentar tertahan\n"
@@ -2161,30 +2671,140 @@ def cmd_channel(message):
     bot.reply_to(message, txt, parse_mode="Markdown", reply_markup=mk)
 
 
+@bot.message_handler(commands=["0auth"])
+def cmd_oauth(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    txt, mk = render_oauth_menu()
+    bot.reply_to(message, txt, parse_mode="Markdown", reply_markup=mk)
+
+
 @bot.message_handler(commands=["addchannel"])
 def cmd_addchannel(message):
     if not can_auto_upload(message.from_user.id):
         return
-    start_oauth_flow(message.chat.id, message.from_user.id)
+    prompt_addchannel_oauth(message.chat.id, message.from_user.id)
 
 
-def start_oauth_flow(chat_id, owner_id=None):
+def prompt_addchannel_oauth(chat_id, owner_id=None):
     if owner_id is None:
         owner_id = ADMIN_ID
-    if not os.path.exists(CLIENT_SECRET_FILE):
-        bot.send_message(chat_id, "❌ File client_secret.json tidak ditemukan di folder bot.")
+    clients = sync_oauth_clients()
+    if not clients:
+        if is_admin_id(owner_id):
+            mk = InlineKeyboardMarkup()
+            mk.row(InlineKeyboardButton("🔑 Kelola /0auth", callback_data="oa_open|0|0"))
+            bot.send_message(
+                chat_id,
+                "❌ Belum ada file OAuth (`client_secret*.json`). Tambahkan dulu lewat `/0auth`.",
+                parse_mode="Markdown",
+                reply_markup=mk,
+            )
+        else:
+            bot.send_message(chat_id, "❌ OAuth belum dikonfigurasi oleh Admin.")
         return
+
+    if not is_admin_id(owner_id):
+        chosen = pick_auto_oauth_key()
+        if not chosen:
+            bot.send_message(
+                chat_id,
+                "⛔ Semua slot OAuth untuk menambah channel sedang penuh. Silakan hubungi Admin.",
+            )
+            return
+        start_oauth_flow(chat_id, owner_id, oauth_key=chosen)
+        return
+
+    usage = get_oauth_usage_map(clients)
+    _, quota_map = get_quota_summary()
+    available_keys = []
+    for ok in clients:
+        allowed, _, _, _ = can_use_oauth_for_channel(ok)
+        if allowed:
+            available_keys.append(ok)
+
+    if not available_keys:
+        lines = ["⛔ *Semua akun OAuth penuh atau nonaktif (tidak bisa dipaksa):*\n"]
+        for ok, entry in clients.items():
+            used_cnt = len(usage.get(ok, []))
+            max_ch = int(entry.get("max_channels", 0) or 0)
+            lim_txt = f"{used_cnt}/{max_ch}" if max_ch > 0 else f"{used_cnt}/∞"
+            st = "⚠️ File hilang" if not get_oauth_secret_path(ok) else ("⏸ Nonaktif" if not entry.get("enabled", True) else "⛔ PENUH")
+            lines.append(f"• *{escape_md(entry.get('label') or ok)}* (`{lim_txt}`) — {st}")
+        lines.append("\nTambahkan OAuth baru atau ubah limit di `/0auth`.")
+        mk = InlineKeyboardMarkup()
+        mk.row(InlineKeyboardButton("🔑 Buka /0auth", callback_data="oa_open|0|0"))
+        bot.send_message(chat_id, "\n".join(lines), parse_mode="Markdown", reply_markup=mk)
+        return
+
+    if len(clients) == 1:
+        start_oauth_flow(chat_id, owner_id, oauth_key=available_keys[0])
+        return
+
+    lines = ["🔑 *Pilih Akun OAuth untuk Tambah Channel*\n"]
+    mk = InlineKeyboardMarkup()
+    for ok, entry in clients.items():
+        label = entry.get("label") or ok
+        used_cnt = len(usage.get(ok, []))
+        max_ch = int(entry.get("max_channels", 0) or 0)
+        lim_txt = f"{used_cnt}/{max_ch}" if max_ch > 0 else f"{used_cnt}/∞"
+        pk = _client_id_to_proj_key(entry.get("client_id", ""))
+        q_used = int(quota_map.get(pk, 0))
+        allowed, reason, _, _ = can_use_oauth_for_channel(ok)
+        if allowed:
+            lines.append(f"• ✅ *{escape_md(label)}* — Slot `{lim_txt}` | Kuota `{q_used:,}/10,000`")
+            mk.row(InlineKeyboardButton(f"🔑 {label[:18]} ({lim_txt} ch)", callback_data=f"oa_pick|{ok}|0"))
+        else:
+            st_lbl = "PENUH" if reason == "full" else ("Nonaktif" if reason == "disabled" else "File hilang")
+            lines.append(f"• ⛔ *{escape_md(label)}* — `{lim_txt}` ({st_lbl})")
+            mk.row(InlineKeyboardButton(f"⛔ {label[:16]} ({lim_txt} {st_lbl})", callback_data=f"oa_blk|{ok}|0"))
+    mk.row(InlineKeyboardButton("⚙️ Kelola /0auth", callback_data="oa_open|0|0"))
+    bot.send_message(chat_id, "\n".join(lines), parse_mode="Markdown", reply_markup=mk)
+
+
+def start_oauth_flow(chat_id, owner_id=None, oauth_key=None):
+    if owner_id is None:
+        owner_id = ADMIN_ID
+    clients = sync_oauth_clients()
+    if oauth_key is None:
+        oauth_key = pick_auto_oauth_key() if clients else None
+    if not oauth_key or oauth_key not in clients:
+        bot.send_message(chat_id, "❌ Tidak ada akun OAuth yang tersedia. Atur di `/0auth`.", parse_mode="Markdown")
+        return
+
+    allowed, reason, used_cnt, max_ch = can_use_oauth_for_channel(oauth_key)
+    entry = clients[oauth_key]
+    label = entry.get("label") or oauth_key
+    if not allowed:
+        if reason == "full":
+            bot.send_message(
+                chat_id,
+                f"⛔ OAuth *{escape_md(label)}* sudah mencapai batas ({used_cnt}/{max_ch} channel) dan tidak bisa dipaksa.",
+                parse_mode="Markdown",
+            )
+        elif reason == "disabled":
+            bot.send_message(chat_id, f"⏸ OAuth *{escape_md(label)}* sedang dinonaktifkan di `/0auth`.", parse_mode="Markdown")
+        else:
+            bot.send_message(chat_id, f"❌ File OAuth untuk *{escape_md(label)}* tidak ditemukan.", parse_mode="Markdown")
+        return
+
+    secret_path = get_oauth_secret_path(oauth_key)
+    if not secret_path:
+        bot.send_message(chat_id, "❌ File client_secret JSON tidak ditemukan di folder bot.")
+        return
+
     flow = Flow.from_client_secrets_file(
-        CLIENT_SECRET_FILE, scopes=SCOPES, redirect_uri="http://localhost"
+        secret_path, scopes=SCOPES, redirect_uri="http://localhost"
     )
     auth_url, _ = flow.authorization_url(
         prompt="consent", access_type="offline", include_granted_scopes="true"
     )
     mk = InlineKeyboardMarkup()
     mk.row(InlineKeyboardButton("🔗 Buka Login Google", url=auth_url))
+    oauth_note = f"🔑 OAuth: {label}\n" if is_admin_id(owner_id) else ""
     sent = bot.send_message(
         chat_id,
-        "🔐 Tambah Channel Baru\n\n"
+        f"🔐 Tambah Channel Baru\n{oauth_note}\n"
         "1️⃣ Tap tombol '🔗 Buka Login Google' di bawah (atau salin link ini ke Chrome/Safari):\n\n"
         f"{auth_url}\n\n"
         "2️⃣ Login Google → pilih Channel/Brand Account → centang SEMUA izin → klik Izinkan.\n"
@@ -2196,6 +2816,7 @@ def start_oauth_flow(chat_id, owner_id=None):
     pending_input[pi_key(chat_id, owner_id)] = {
         "type": "oauth_url",
         "flow": flow,
+        "oauth_key": oauth_key,
         "prompt_msg_id": sent.message_id,
         "owner_id": owner_id,
     }
@@ -2295,11 +2916,18 @@ def cmd_status(message):
     pend_cmt_cnt = len(load_pending_comments())
     api_mode_txt = f"Local Bot API ({LOCAL_BOT_API_URL}, Limit 2 GB)" if USE_LOCAL_BOT_API else "Telegram Official API (Limit 50 MB)"
     today_pt, quota_map = get_quota_summary()
+    oauth_clients = sync_oauth_clients(save_if_changed=False)
+    pk_labels = {
+        _client_id_to_proj_key(entry.get("client_id", "")): entry.get("label") or ok
+        for ok, entry in oauth_clients.items()
+    }
     if quota_map:
         q_lines = []
         for pk, used_u in quota_map.items():
             rem_up = max(0, (10000 - used_u) // 1750)
-            q_lines.append(f"  • `{pk}`: `{used_u:,}/10,000` unit (~sisa {rem_up} upload)")
+            lbl = pk_labels.get(pk)
+            pk_disp = f"{escape_md(lbl)} (`{pk}`)" if lbl else f"`{pk}`"
+            q_lines.append(f"  • {pk_disp}: `{used_u:,}/10,000` unit (~sisa {rem_up} upload)")
         quota_txt = f"\n📈 *Estimasi Kuota YouTube ({today_pt} PT):*\n" + "\n".join(q_lines)
     else:
         quota_txt = f"\n📈 *Estimasi Kuota YouTube ({today_pt} PT):* `0/10,000` unit (~5 upload)"
@@ -2309,6 +2937,7 @@ def cmd_status(message):
         f"⚙️ Proses Aktif: `{active_tasks}/{MAX_CONCURRENT}` | ⏳ Antrean: `{queued_tasks}`\n"
         f"💬 Komentar Tertahan: `{pend_cmt_cnt}` antrean\n"
         f"📺 Channel Terhubung: `{len(channels)}` channel\n"
+        f"🔑 Akun OAuth: `{len(oauth_clients)}` terdaftar\n"
         f"👥 Teman Diizinkan: `{len(bot_config['allowed_users'])}` orang\n"
         f"🍪 Cookies: `{'Aktif' if os.path.exists(COOKIES_FILE) else 'Belum ada'}`\n"
         f"🌐 Bot API: `{api_mode_txt}`{quota_txt}"
@@ -2843,6 +3472,49 @@ def handle_media(message):
         bot.reply_to(message, "✅ File `cookies.txt` berhasil diperbarui!", parse_mode="Markdown")
         return
 
+    # 1b. Upload file client_secret*.json untuk Multi-OAuth /0auth (Khusus Admin)
+    doc_fname = (message.document.file_name or "") if message.document else ""
+    is_oauth_json_upload = bool(
+        message.document
+        and (
+            (state and state.get("type") == "await_oauth_json")
+            or (
+                doc_fname.lower().startswith("client_secret")
+                and doc_fname.lower().endswith(".json")
+            )
+        )
+    )
+    if is_oauth_json_upload:
+        if not is_admin_id(uid):
+            return
+        if not doc_fname.lower().endswith(".json"):
+            bot.reply_to(message, "❌ File OAuth harus berformat `.json` (`client_secret*.json`). Kirim ulang atau ketik `/batal`.", parse_mode="Markdown")
+            return
+        tmp_oauth = None
+        try:
+            fd, tmp_oauth = tempfile.mkstemp(prefix=".oauth_upload_", suffix=".json", dir=BASE_DIR)
+            os.close(fd)
+            os.chmod(tmp_oauth, 0o600)
+            download_tg_file(message.document.file_id, tmp_oauth)
+            with open(tmp_oauth, "rb") as f:
+                raw_bytes = f.read()
+            ok, _entry, is_new = register_oauth_client_from_json_bytes(raw_bytes)
+            if state and state.get("type") == "await_oauth_json":
+                pending_input.pop(pkey, None)
+                safe_delete(chat_id, state.get("prompt_msg_id"))
+            txt, mk = render_oauth_detail(ok)
+            status_hdr = "✅ *Akun OAuth baru berhasil ditambahkan!*" if is_new else "✅ *File kredensial OAuth berhasil diperbarui!*"
+            bot.reply_to(message, f"{status_hdr}\n\n{txt}", parse_mode="Markdown", reply_markup=mk)
+        except Exception as e:
+            bot.reply_to(message, f"❌ Gagal membaca file OAuth: `{safe_err(e, 250)}`", parse_mode="Markdown")
+        finally:
+            if tmp_oauth and os.path.exists(tmp_oauth):
+                try:
+                    os.remove(tmp_oauth)
+                except OSError:
+                    pass
+        return
+
     # 2. Upload Aset Channel (Intro / Outro / Overlay PNG) - Khusus Admin
     if state and state["type"] == "await_asset":
         if not is_admin_id(uid):
@@ -3044,21 +3716,7 @@ def _process_single_youtube_link(message, url, msg_id):
     status_msg = bot.reply_to(message, "🔍 Memindai informasi video & thumbnail...")
 
     try:
-        used_cookies = False
-        try:
-            with open_ydl(use_cookies=False) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except Exception:
-            if os.path.exists(COOKIES_FILE):
-                used_cookies = True
-                try:
-                    with open_ydl(use_cookies=True) as ydl:
-                        info = ydl.extract_info(url, download=False)
-                except Exception as ck_err:
-                    notify_cookie_revoked(ck_err, "Scan Link")
-                    raise
-            else:
-                raise
+        info, used_cookies = extract_info_with_cookie_fallback(url, chat_id)
 
         title = info.get("title", "Video YouTube")
         thumb_url = info.get("thumbnail", "")
@@ -3142,12 +3800,26 @@ def handle_pending_text(message):
             creds = flow.credentials
             meta = fetch_channel_metadata_from_creds(creds)
             cid = meta["id"]
+            oauth_key = state.get("oauth_key")
             pending_input.pop(pkey, None)
             safe_delete(chat_id, state.get("prompt_msg_id"))
 
+            if oauth_key:
+                allowed, _reason, used_cnt, max_ch = can_use_oauth_for_channel(oauth_key, channel_id=cid)
+                if not allowed:
+                    entry_lbl = escape_md(bot_config.get("oauth_clients", {}).get(oauth_key, {}).get("label") or oauth_key)
+                    bot.reply_to(
+                        message,
+                        f"⛔ Channel tidak disimpan: OAuth *{entry_lbl}* sudah mencapai batas ({used_cnt}/{max_ch} channel) atau nonaktif, dan tidak bisa dipaksa.",
+                        parse_mode="Markdown",
+                    )
+                    return
+
             if is_admin_id(uid):
-                with open(os.path.join(TOKENS_DIR, f"{cid}.json"), "w", encoding="utf-8") as f:
+                token_path = os.path.join(TOKENS_DIR, f"{cid}.json")
+                with open(token_path, "w", encoding="utf-8") as f:
                     f.write(creds.to_json())
+                os.chmod(token_path, 0o600)
                 channels = load_channels()
                 channels[cid] = meta
                 save_channels(channels)
@@ -3164,6 +3836,7 @@ def handle_pending_text(message):
                 pending_channels[req_id] = {
                     "creds_json": creds.to_json(),
                     "meta": meta,
+                    "oauth_key": oauth_key,
                     "owner_id": uid,
                     "chat_id": chat_id,
                     "name": full_name,
@@ -3191,6 +3864,47 @@ def handle_pending_text(message):
                 )
         except Exception as e:
             bot.reply_to(message, f"❌ Gagal verifikasi OAuth: `{escape_md(str(e)[:250])}`", parse_mode="Markdown")
+        return
+
+    # 1b. Input Label / Limit Custom OAuth (/0auth) - Khusus Admin
+    if state["type"] == "oa_label":
+        if not is_admin_id(uid):
+            return
+        ok = state.get("oauth_key")
+        new_lbl = text.strip()[:40]
+        if not new_lbl:
+            bot.reply_to(message, "❌ Label tidak boleh kosong. Ketik label baru atau `/batal`.", parse_mode="Markdown")
+            return
+        pending_input.pop(pkey, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        clients = sync_oauth_clients(save_if_changed=False)
+        if ok not in clients:
+            bot.reply_to(message, "❌ Akun OAuth tidak ditemukan.")
+            return
+        clients[ok]["label"] = new_lbl
+        save_config(bot_config)
+        txt, mk = render_oauth_detail(ok)
+        bot.reply_to(message, f"✅ Label OAuth diperbarui!\n\n{txt}", parse_mode="Markdown", reply_markup=mk)
+        return
+
+    if state["type"] == "oa_limit_custom":
+        if not is_admin_id(uid):
+            return
+        ok = state.get("oauth_key")
+        if not text.isdigit():
+            bot.reply_to(message, "❌ Masukkan angka bulat `>= 0` (`0` untuk Unlimited), atau `/batal`.", parse_mode="Markdown")
+            return
+        limit_val = int(text)
+        pending_input.pop(pkey, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        clients = sync_oauth_clients(save_if_changed=False)
+        if ok not in clients:
+            bot.reply_to(message, "❌ Akun OAuth tidak ditemukan.")
+            return
+        clients[ok]["max_channels"] = limit_val
+        save_config(bot_config)
+        txt, mk = render_oauth_detail(ok)
+        bot.reply_to(message, f"✅ Limit channel OAuth diperbarui!\n\n{txt}", parse_mode="Markdown", reply_markup=mk)
         return
 
     # 2. Buat Podcast Baru (Judul -> Deskripsi -> Cover) - Khusus Admin
@@ -3420,7 +4134,7 @@ def handle_callback(call):
     if action in ("acc_ch", "rej_ch"):
         if not is_admin_id(uid):
             return
-        req = pending_channels.pop(param, None)
+        req = pending_channels.get(param)
         if not req:
             bot.answer_callback_query(call.id, "⚠️ Pengajuan channel sudah kedaluwarsa/diproses.", show_alert=True)
             return
@@ -3428,8 +4142,21 @@ def handle_callback(call):
         cid = meta["id"]
         ch_lbl = format_channel_label(meta)
         if action == "acc_ch":
-            with open(os.path.join(TOKENS_DIR, f"{cid}.json"), "w", encoding="utf-8") as f:
+            req_ok = req.get("oauth_key")
+            if req_ok:
+                allowed, _reason, used_cnt, max_ch = can_use_oauth_for_channel(req_ok, channel_id=cid)
+                if not allowed:
+                    bot.answer_callback_query(
+                        call.id,
+                        f"⛔ OAuth sudah penuh ({used_cnt}/{max_ch} channel) atau nonaktif. Tidak bisa dipaksa! Naikkan limit / tambah OAuth di /0auth dulu.",
+                        show_alert=True,
+                    )
+                    return
+            pending_channels.pop(param, None)
+            token_path = os.path.join(TOKENS_DIR, f"{cid}.json")
+            with open(token_path, "w", encoding="utf-8") as f:
                 f.write(req["creds_json"])
+            os.chmod(token_path, 0o600)
             channels = load_channels()
             channels[cid] = meta
             save_channels(channels)
@@ -3448,6 +4175,7 @@ def handle_callback(call):
             except Exception:
                 pass
         else:
+            pending_channels.pop(param, None)
             bot.answer_callback_query(call.id, "❌ Channel ditolak.")
             bot.edit_message_text(
                 f"❌ Pengajuan channel *{escape_md(ch_lbl)}* dari *{escape_md(req['name'])}* (`{req['owner_id']}`) *DITOLAK*.",
@@ -3517,15 +4245,166 @@ def handle_callback(call):
         pending_input[pi_key(chat_id, uid)] = {"type": "quick_cmt_text", "video_id": param, "channel_id": msg_id, "prompt_msg_id": sent.message_id}
         return
 
-    # --- MENU KELOLA CHANNEL, ASET, PODCAST, JADWAL & KOMENTAR (ADMIN) ---
-    if action in ("ch_def", "ch_del", "ch_add", "ch_ref", "ch_health", "tmpl_pick", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch"):
+    # --- MENU KELOLA CHANNEL, MULTI-OAUTH, ASET, PODCAST, JADWAL & KOMENTAR (ADMIN) ---
+    if action in (
+        "ch_def", "ch_del", "ch_add", "ch_ref", "ch_health",
+        "oa_open", "oa_list", "oa_view", "oa_add", "oa_limm", "oa_lim", "oa_limc", "oa_lbl", "oa_tog", "oa_dela", "oa_delc", "oa_pick", "oa_blk",
+        "tmpl_pick", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch",
+    ):
         if not is_admin_id(uid):
             bot.answer_callback_query(call.id, "⛔ Khusus Admin.")
             return
 
         if action == "ch_add":
+            bot.answer_callback_query(call.id, "Menyiapkan OAuth...")
+            prompt_addchannel_oauth(chat_id, uid)
+            return
+
+        if action in ("oa_open", "oa_list"):
+            bot.answer_callback_query(call.id, "🔑 Menu Multi-OAuth")
+            txt, mk = render_oauth_menu()
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_view":
+            bot.answer_callback_query(call.id, "Detail OAuth")
+            txt, mk = render_oauth_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_add":
+            bot.answer_callback_query(call.id, "Kirim file client_secret*.json")
+            sent = bot.send_message(
+                chat_id,
+                "📤 *Tambah Akun OAuth Baru*\n\n"
+                "Kirim file `client_secret*.json` (tipe Desktop/Web dari Google Cloud Console) sebagai **File/Document** ke chat ini.\n"
+                "Ketik `/batal` untuk membatalkan.",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {"type": "await_oauth_json", "prompt_msg_id": sent.message_id}
+            return
+        if action == "oa_limm":
+            bot.answer_callback_query(call.id, "Atur limit channel")
+            txt, mk = render_oauth_limit_menu(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_lim":
+            clients = sync_oauth_clients(save_if_changed=False)
+            if param not in clients:
+                bot.answer_callback_query(call.id, "❌ OAuth tidak ditemukan.", show_alert=True)
+                return
+            lim_val = max(0, int(msg_id)) if str(msg_id).isdigit() else 0
+            clients[param]["max_channels"] = lim_val
+            save_config(bot_config)
+            lbl_lim = f"{lim_val} channel" if lim_val > 0 else "Unlimited"
+            bot.answer_callback_query(call.id, f"✅ Limit diatur: {lbl_lim}")
+            txt, mk = render_oauth_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_limc":
+            bot.answer_callback_query(call.id, "Ketik angka limit")
+            sent = bot.send_message(
+                chat_id,
+                "🔢 Ketik batas maksimal channel untuk OAuth ini (angka bulat, `0` untuk Unlimited), atau `/batal`:",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {
+                "type": "oa_limit_custom",
+                "oauth_key": param,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
+        if action == "oa_lbl":
+            bot.answer_callback_query(call.id, "Ketik label baru")
+            sent = bot.send_message(
+                chat_id,
+                "✏️ Ketik **nama/label baru** untuk akun OAuth ini (maks. 40 karakter), atau `/batal`:",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {
+                "type": "oa_label",
+                "oauth_key": param,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
+        if action == "oa_tog":
+            clients = sync_oauth_clients(save_if_changed=False)
+            if param not in clients:
+                bot.answer_callback_query(call.id, "❌ OAuth tidak ditemukan.", show_alert=True)
+                return
+            new_state = not clients[param].get("enabled", True)
+            clients[param]["enabled"] = new_state
+            save_config(bot_config)
+            bot.answer_callback_query(call.id, "▶️ OAuth diaktifkan" if new_state else "⏸ OAuth dinonaktifkan")
+            txt, mk = render_oauth_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_dela":
+            clients = sync_oauth_clients(save_if_changed=False)
+            entry = clients.get(param)
+            if not entry:
+                bot.answer_callback_query(call.id, "❌ OAuth tidak ditemukan.", show_alert=True)
+                return
+            usage = get_oauth_usage_map(clients)
+            used_cnt = len(usage.get(param, []))
+            warn = (
+                f"\n\n⚠️ *Catatan:* Saat ini ada `{used_cnt}` channel terhubung ke OAuth ini. "
+                "Channel yang sudah terhubung tetap memakai token masing-masing, tetapi OAuth ini tidak bisa dipakai untuk `/addchannel` baru."
+                if used_cnt else ""
+            )
+            bot.answer_callback_query(call.id, "Konfirmasi hapus OAuth")
+            mk_del = InlineKeyboardMarkup()
+            mk_del.row(
+                InlineKeyboardButton("✅ Ya, Hapus", callback_data=f"oa_delc|{param}|0"),
+                InlineKeyboardButton("⬅️ Batal", callback_data=f"oa_view|{param}|0"),
+            )
+            bot.edit_message_text(
+                f"🗑 *Hapus Akun OAuth?*\n\n"
+                f"• Label: *{escape_md(entry.get('label') or param)}*\n"
+                f"• File: `{escape_md(entry.get('file', '-'))}`{warn}",
+                chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk_del,
+            )
+            return
+        if action == "oa_delc":
+            clients = sync_oauth_clients(save_if_changed=False)
+            entry = clients.pop(param, None)
+            if entry:
+                fname = entry.get("file", "")
+                if fname:
+                    fp = os.path.join(BASE_DIR, fname)
+                    if os.path.isfile(fp):
+                        try:
+                            os.remove(fp)
+                        except OSError:
+                            pass
+                save_config(bot_config)
+                bot.answer_callback_query(call.id, "🗑 Akun OAuth dihapus.")
+            else:
+                bot.answer_callback_query(call.id, "⚠️ OAuth sudah tidak ada.")
+            txt, mk = render_oauth_menu()
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "oa_pick":
+            allowed, reason, used_cnt, max_ch = can_use_oauth_for_channel(param)
+            if not allowed:
+                msg_err = (
+                    f"⛔ OAuth ini sudah penuh ({used_cnt}/{max_ch} channel) dan tidak bisa dipaksa."
+                    if reason == "full"
+                    else "⏸ OAuth ini sedang nonaktif atau file tidak ditemukan."
+                )
+                bot.answer_callback_query(call.id, msg_err, show_alert=True)
+                return
             bot.answer_callback_query(call.id, "Membuat link OAuth...")
-            start_oauth_flow(chat_id)
+            safe_delete(chat_id, bot_msg_id)
+            start_oauth_flow(chat_id, uid, oauth_key=param)
+            return
+        if action == "oa_blk":
+            allowed, reason, used_cnt, max_ch = can_use_oauth_for_channel(param)
+            if reason == "full":
+                msg_err = f"⛔ OAuth ini sudah penuh ({used_cnt}/{max_ch} channel)! Tidak bisa dipaksa. Pilih OAuth lain atau atur limit di /0auth."
+            elif reason == "disabled":
+                msg_err = "⏸ OAuth ini sedang dinonaktifkan di /0auth."
+            else:
+                msg_err = "⚠️ File OAuth tidak ditemukan."
+            bot.answer_callback_query(call.id, msg_err, show_alert=True)
             return
         if action == "ch_def":
             bot_config["default_channel"] = param
@@ -4026,8 +4905,10 @@ def handle_callback(call):
                     "progress_hooks": [make_progress_hook(lambda t: update_status(t, False), "📥 Mengunduh Audio")],
                     "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
                 }
-                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
-                    ydl.download([url])
+                download_with_cookie_fallback(
+                    url, extra_opts, session.get("use_cookies", False),
+                    chat_id=chat_id, context_label="unduh media",
+                )
                 file_path = find_downloaded_file(work_dir, (".mp3", ".m4a", ".webm", ".opus"))
                 stop_ev, anim_t = start_telegram_upload_animation(chat_id, lambda t: update_status(t, False), f"📤 Mengunggah MP3 ({format_size(os.path.getsize(file_path))})...", "upload_audio")
                 try:
@@ -4047,8 +4928,10 @@ def handle_callback(call):
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(lambda t: update_status(t, False), f"📥 Mengunduh {height}p")],
                 }
-                with open_ydl(use_cookies=session.get("use_cookies", False), extra_opts=extra_opts) as ydl:
-                    ydl.download([url])
+                download_with_cookie_fallback(
+                    url, extra_opts, session.get("use_cookies", False),
+                    chat_id=chat_id, context_label="unduh media",
+                )
                 file_path = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
                 sz = format_size(os.path.getsize(file_path))
                 stop_ev, anim_t = start_telegram_upload_animation(chat_id, lambda t: update_status(t, False), f"📤 Mengunggah Video {height}p ({sz})...", "upload_video")
