@@ -105,8 +105,12 @@ class ChannelProxyTest(unittest.TestCase):
         self.assertEqual(http_socks.proxy_info.proxy_pass, "pass")
         self.assertTrue(http_socks.proxy_info.proxy_rdns)
 
+        self.assertNotIn(308, http_socks.redirect_codes)
+
         http_http = ns["build_httplib2_http"]("http://5.6.7.8:8080")
         self.assertEqual(http_http.proxy_info.proxy_type, socks.PROXY_TYPE_HTTP)
+        self.assertNotIn(308, http_http.redirect_codes)
+        self.assertNotIn(308, ns["build_httplib2_http"]("").redirect_codes)
 
     def test_build_youtube_client_routing(self):
         ns = _load_proxy_namespace()

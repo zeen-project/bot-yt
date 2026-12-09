@@ -402,28 +402,32 @@ def build_proxy_requests_session(proxy_url):
 
 def build_httplib2_http(proxy_url):
     if not proxy_url:
-        return httplib2.Http()
-    if socks is None:
-        raise RuntimeError("PySocks belum terpasang di environment bot.")
-    parsed = urlparse(proxy_url)
-    scheme = (parsed.scheme or "http").lower()
-    if scheme in ("http", "https"):
-        ptype = socks.PROXY_TYPE_HTTP
-    elif scheme in ("socks5", "socks5h"):
-        ptype = socks.PROXY_TYPE_SOCKS5
-    elif scheme == "socks4":
-        ptype = socks.PROXY_TYPE_SOCKS4
+        http = httplib2.Http()
     else:
-        raise ValueError(f"Skema proxy tidak didukung: {scheme}")
-    pinfo = httplib2.ProxyInfo(
-        proxy_type=ptype,
-        proxy_host=parsed.hostname,
-        proxy_port=parsed.port,
-        proxy_rdns=True,
-        proxy_user=parsed.username,
-        proxy_pass=parsed.password,
-    )
-    return httplib2.Http(proxy_info=pinfo)
+        if socks is None:
+            raise RuntimeError("PySocks belum terpasang di environment bot.")
+        parsed = urlparse(proxy_url)
+        scheme = (parsed.scheme or "http").lower()
+        if scheme in ("http", "https"):
+            ptype = socks.PROXY_TYPE_HTTP
+        elif scheme in ("socks5", "socks5h"):
+            ptype = socks.PROXY_TYPE_SOCKS5
+        elif scheme == "socks4":
+            ptype = socks.PROXY_TYPE_SOCKS4
+        else:
+            raise ValueError(f"Skema proxy tidak didukung: {scheme}")
+        pinfo = httplib2.ProxyInfo(
+            proxy_type=ptype,
+            proxy_host=parsed.hostname,
+            proxy_port=parsed.port,
+            proxy_rdns=True,
+            proxy_user=parsed.username,
+            proxy_pass=parsed.password,
+        )
+        http = httplib2.Http(proxy_info=pinfo)
+    # Google resumable upload returns HTTP 308 without a Location header
+    http.redirect_codes = set(http.redirect_codes) - {308}
+    return http
 
 
 def refresh_creds_for_channel(creds, channel_id=None):
