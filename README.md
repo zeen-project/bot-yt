@@ -11,6 +11,7 @@ Bot Telegram berbasis Python untuk berjalan 24/7 di **Termux (Android / Redfinge
 - **Kelola & Buat Podcast (`/podcast`):** Lihat daftar Podcast/Playlist channel atau buat Podcast baru lengkap dengan *auto-crop* cover rasio **1:1** (`1000x1000`).
 - **Pantau Jadwal Tayang (`/jadwal`):** Tampilkan daftar video terjadwal YouTube (zona waktu **WIB**) beserta antrean render/upload lokal & komentar tertahan (bisa edit/hapus antrean).
 - **Pemisahan Akses (Admin vs Teman):** Teman hanya mendapat menu *Downloader* (Video 1080p+, MP3, Thumbnail HD 16:9 `1280x720`, ekspor metadata `.txt`) lewat persetujuan 1 klik (`bot_config.json`).
+- **Kompatibilitas Video iPhone:** Pengunduh memprioritaskan MP4/H.264/AAC. Video yang sudah sesuai dikirim tanpa re-encode; FFmpeg hanya mengonversi sumber yang tidak kompatibel (misalnya AV1/VP9) ke H.264 (`yuv420p`) dan AAC agar lebih kompatibel saat disimpan ke galeri iOS.
 - **Pemeliharaan Jarak Jauh:** Update kode dari GitHub (`/update_bot`), update `yt-dlp` (`/update_ytdlp`), cek penyimpanan (`/status`), dan restart (`/restart`) langsung dari Telegram.
 
 ---
@@ -59,7 +60,7 @@ File berikut dikecualikan lewat `.gitignore` dan tersimpan lokal di `~/bot-yt`:
 - `client_secret.json` — Kredensial OAuth Google Cloud Console (*OAuth Consent Screen* disarankan berstatus **Published / In Production** agar token login tidak kedaluwarsa tiap 7 hari).
 - `tokens/<channel_id>.json` & `channels.json` — Token OAuth dan metadata multi-channel (otomatis dibuat lewat `/addchannel`).
 - `assets/<channel_id>/` — Menyimpan `intro.mp4`, `outro.mp4`, dan `overlay.png` per channel (diatur lewat `/aset`).
-- `cookies.txt` — (Opsional) Untuk membuka video YouTube berbatas usia (*age-restricted*). Cukup kirim file bernama `cookies.txt` langsung ke chat bot kapan saja.
+- Cookies YouTube diambil langsung dari profil Firefox yang sudah login di VPS; bot tidak lagi memakai `cookies.txt`.
 - `bot_config.json` — Konfigurasi daftar teman, template deskripsi, kategori, dan channel default.
 
 ---
@@ -125,5 +126,5 @@ Jika muncul sesi `server` dan `ytbot` (serta `monitor` bila aktif), maka seluruh
 
 - **`Connection refused` pada `localhost:8081`:** Local Bot API Server belum menyala. Jalankan ulang `bash ~/.termux/boot/start-bot.sh`.
 - **`Error code: 409 Conflict`:** Ada proses `bot_yt.py` ganda yang memakai token sama. Jalankan `pkill -9 -f bot_yt.py` lalu nyalakan ulang lewat `bash ~/.termux/boot/start-bot.sh`.
-- **`Sign in to confirm your age` saat mengunduh:** Video terkena pembatasan usia. Ekspor `cookies.txt` dari browser (ekstensi *Get cookies.txt LOCALLY* di mode Incognito) lalu kirim file tersebut sebagai Document ke chat bot.
+- **`Sign in to confirm your age` / `confirm you're not a bot`:** yt-dlp reads cookies from the Firefox profile. Keep the account signed in, and ensure Firefox is closed while yt-dlp reads its cookie database.
 - **Kuota Upload Harian (`quotaExceeded`):** 1 proyek Google Cloud Console memiliki kuota 10.000 unit/hari (±5 upload lengkap per hari) dan otomatis reset pukul 00:00 PT (~14:00 WIB).

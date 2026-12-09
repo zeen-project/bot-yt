@@ -6,3 +6,4 @@ yt-dlp-ejs
 google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2
+PySocks

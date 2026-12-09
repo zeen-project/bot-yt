@@ -38,6 +38,12 @@ from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+import httplib2
+import google_auth_httplib2
+try:
+    import socks
+except ImportError:
+    socks = None
 
 load_dotenv()
 
@@ -50,7 +56,6 @@ ALLOWED_GROUP_ID = int(os.getenv("ALLOWED_GROUP_ID", "0"))
 ALLOWED_TOPIC_ID = int(os.getenv("ALLOWED_TOPIC_ID", "0"))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "client_secret.json")
 LEGACY_TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
 CONFIG_FILE = os.path.join(BASE_DIR, "bot_config.json")
@@ -207,6 +212,8 @@ def load_config():
         "desc_template": "",
         "comment_template": "",
         "channel_templates": {},
+        "channel_proxies": {},
+        "oauth_proxies": {},
         "oauth_clients": {},
         "default_category": "20",
         "default_channel": "",
@@ -223,6 +230,10 @@ def load_config():
             pass
     if not isinstance(default_cfg.get("channel_templates"), dict):
         default_cfg["channel_templates"] = {}
+    if not isinstance(default_cfg.get("channel_proxies"), dict):
+        default_cfg["channel_proxies"] = {}
+    if not isinstance(default_cfg.get("oauth_proxies"), dict):
+        default_cfg["oauth_proxies"] = {}
     if not isinstance(default_cfg.get("oauth_clients"), dict):
         default_cfg["oauth_clients"] = {}
     return default_cfg
@@ -245,6 +256,220 @@ def set_channel_template(channel_id, kind, value):
         entry = ct.setdefault(channel_id, {})
         entry[kind] = value
     save_config(bot_config)
+
+def normalize_proxy_url(raw):
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Proxy tidak boleh kosong.")
+    if "://" not in text:
+        parts = text.split(":")
+        if len(parts) == 2:
+            host, port_s = parts
+            text = f"http://{host.strip()}:{port_s.strip()}"
+        elif len(parts) == 4:
+            host, port_s, user_s, pass_s = parts
+            text = f"http://{user_s.strip()}:{pass_s.strip()}@{host.strip()}:{port_s.strip()}"
+        else:
+            raise ValueError("Format proxy tidak dikenali. Gunakan http://user:pass@ip:port, socks5://user:pass@ip:port, atau ip:port:user:pass.")
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https", "socks5", "socks5h", "socks4"):
+        raise ValueError("Protokol proxy harus http, https, socks5, socks5h, atau socks4.")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Host/IP proxy tidak valid.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Port proxy harus angka 1-65535.") from exc
+    if not port or port < 1 or port > 65535:
+        raise ValueError("Port proxy harus antara 1 dan 65535.")
+    auth = ""
+    if parsed.username is not None:
+        auth = parsed.username
+        if parsed.password is not None:
+            auth += f":{parsed.password}"
+        auth += "@"
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{auth}{host_fmt}:{port}"
+
+
+def mask_proxy_url(proxy_url):
+    if not proxy_url:
+        return "Langsung (IP VPS)"
+    try:
+        parsed = urlparse(proxy_url)
+        host = parsed.hostname or ""
+        host_fmt = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        auth = ""
+        if parsed.username is not None:
+            auth = f"{parsed.username}:***@" if parsed.password is not None else f"{parsed.username}@"
+        return f"{parsed.scheme}://{auth}{host_fmt}:{port}"
+    except Exception:
+        return "***"
+
+
+def get_oauth_proxy(oauth_key):
+    if not oauth_key:
+        return ""
+    op = bot_config.get("oauth_proxies", {})
+    if not isinstance(op, dict):
+        return ""
+    return str(op.get(oauth_key, "") or "").strip()
+
+
+def set_oauth_proxy(oauth_key, proxy_url):
+    if not oauth_key:
+        return
+    op = bot_config.setdefault("oauth_proxies", {})
+    if proxy_url:
+        op[oauth_key] = normalize_proxy_url(proxy_url)
+    else:
+        op.pop(oauth_key, None)
+    save_config(bot_config)
+
+
+def get_channel_oauth_key(channel_id):
+    if not channel_id:
+        return ""
+    clients = bot_config.get("oauth_clients", {})
+    loader = globals().get("load_channels")
+    if callable(loader):
+        try:
+            ch = loader().get(channel_id, {})
+        except Exception:
+            ch = {}
+        ok = str(ch.get("oauth_key") or "").strip() if isinstance(ch, dict) else ""
+        if ok:
+            return ok
+    tokens_dir = globals().get("TOKENS_DIR")
+    if tokens_dir and os.path.exists(os.path.join(tokens_dir, f"{channel_id}.json")):
+        key_fn = globals().get("get_channel_client_key")
+        proj_fn = globals().get("_client_id_to_proj_key")
+        if callable(key_fn):
+            pk = key_fn(channel_id)
+            if pk in clients:
+                return pk
+            if callable(proj_fn):
+                for ok, entry in clients.items():
+                    if proj_fn(entry.get("client_id", "")) == pk:
+                        return ok
+    return ""
+
+
+def get_channel_proxy_info(channel_id):
+    if not channel_id:
+        return "", "direct"
+    cp = bot_config.get("channel_proxies", {})
+    if isinstance(cp, dict):
+        ch_px = str(cp.get(channel_id, "") or "").strip()
+        if ch_px:
+            return ch_px, "channel"
+    ok = get_channel_oauth_key(channel_id)
+    if ok:
+        oa_px = get_oauth_proxy(ok)
+        if oa_px:
+            return oa_px, f"oauth:{ok}"
+    return "", "direct"
+
+
+def get_channel_proxy(channel_id):
+    proxy_url, _src = get_channel_proxy_info(channel_id)
+    return proxy_url
+
+
+def set_channel_proxy(channel_id, proxy_url):
+    if not channel_id:
+        return
+    cp = bot_config.setdefault("channel_proxies", {})
+    if proxy_url:
+        cp[channel_id] = normalize_proxy_url(proxy_url)
+    else:
+        cp.pop(channel_id, None)
+    save_config(bot_config)
+
+
+def build_proxy_requests_session(proxy_url):
+    sess = requests.Session()
+    if proxy_url:
+        req_url = proxy_url
+        if req_url.startswith("socks5://"):
+            req_url = "socks5h://" + req_url[len("socks5://"):]
+        sess.proxies.update({"http": req_url, "https": req_url})
+    return sess
+
+
+def build_httplib2_http(proxy_url):
+    if not proxy_url:
+        return httplib2.Http()
+    if socks is None:
+        raise RuntimeError("PySocks belum terpasang di environment bot.")
+    parsed = urlparse(proxy_url)
+    scheme = (parsed.scheme or "http").lower()
+    if scheme in ("http", "https"):
+        ptype = socks.PROXY_TYPE_HTTP
+    elif scheme in ("socks5", "socks5h"):
+        ptype = socks.PROXY_TYPE_SOCKS5
+    elif scheme == "socks4":
+        ptype = socks.PROXY_TYPE_SOCKS4
+    else:
+        raise ValueError(f"Skema proxy tidak didukung: {scheme}")
+    pinfo = httplib2.ProxyInfo(
+        proxy_type=ptype,
+        proxy_host=parsed.hostname,
+        proxy_port=parsed.port,
+        proxy_rdns=True,
+        proxy_user=parsed.username,
+        proxy_pass=parsed.password,
+    )
+    return httplib2.Http(proxy_info=pinfo)
+
+
+def refresh_creds_for_channel(creds, channel_id=None):
+    proxy_url = get_channel_proxy(channel_id)
+    if proxy_url:
+        sess = build_proxy_requests_session(proxy_url)
+        try:
+            creds.refresh(Request(session=sess))
+        finally:
+            sess.close()
+    else:
+        creds.refresh(Request())
+
+
+def build_youtube_client(creds, channel_id=None):
+    proxy_url = get_channel_proxy(channel_id)
+    if proxy_url:
+        http = build_httplib2_http(proxy_url)
+        authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=http)
+        return build("youtube", "v3", http=authed_http, cache_discovery=False)
+    return build("youtube", "v3", credentials=creds)
+
+
+def test_channel_proxy(proxy_url):
+    sess = build_proxy_requests_session(proxy_url)
+    try:
+        try:
+            r = sess.get("https://ipinfo.io/json", timeout=12)
+            if r.status_code == 200:
+                info = r.json()
+                ip_addr = info.get("ip", "?")
+                country = info.get("country", "")
+                org = info.get("org", "")
+                extra = " · ".join(x for x in (country, org) if x)
+                return True, f"{ip_addr}" + (f" ({extra})" if extra else "")
+        except Exception:
+            pass
+        r2 = sess.get("https://api.ipify.org?format=json", timeout=12)
+        if r2.status_code == 200:
+            return True, str(r2.json().get("ip", "?"))
+        return False, f"HTTP {r2.status_code}"
+    except Exception as exc:
+        return False, str(exc)[:120]
+    finally:
+        sess.close()
+
 
 
 def render_template_vars(text, title="", channel_id=""):
@@ -736,8 +961,14 @@ def format_channel_label(ch):
     return ch.get("title", "Channel")
 
 
-def fetch_channel_metadata_from_creds(creds):
-    yt = build("youtube", "v3", credentials=creds)
+def fetch_channel_metadata_from_creds(creds, channel_id=None, proxy_url=None):
+    px = proxy_url if proxy_url is not None else get_channel_proxy(channel_id)
+    if px:
+        http = build_httplib2_http(px)
+        authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=http)
+        yt = build("youtube", "v3", http=authed_http, cache_discovery=False)
+    else:
+        yt = build("youtube", "v3", credentials=creds)
     resp = yt.channels().list(part="snippet,contentDetails", mine=True).execute()
     items = resp.get("items", [])
     if not items:
@@ -770,10 +1001,10 @@ def get_youtube_service(channel_id=None):
 
     creds = Credentials.from_authorized_user_file(token_path, SCOPES)
     if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        refresh_creds_for_channel(creds, channel_id)
         with open(token_path, "w", encoding="utf-8") as f:
             f.write(creds.to_json())
-    return build("youtube", "v3", credentials=creds)
+    return build_youtube_client(creds, channel_id)
 
 
 def migrate_legacy_token():
@@ -820,6 +1051,7 @@ def setup_bot_commands():
             BotCommand("channel", "Kelola multi-channel YouTube"),
             BotCommand("addchannel", "Tambah channel via Browser HP"),
             BotCommand("0auth", "Kelola multi-OAuth & limit channel"),
+            BotCommand("proxy", "Atur proxy IP per channel YouTube"),
             BotCommand("aset", "Kelola Intro, Outro & Overlay PNG"),
             BotCommand("podcast", "Kelola & buat Podcast YouTube"),
             BotCommand("jadwal", "Cek jadwal tayang, antrean & komen tertahan"),
@@ -982,44 +1214,6 @@ def make_bar(percent, length=10):
     return "▓" * filled + "░" * (length - filled)
 
 
-def normalize_cookie_file(cookie_path):
-    """Convert a raw Cookie header to a Netscape file in the temporary copy."""
-    with open(cookie_path, "r", encoding="utf-8-sig") as cookie_file:
-        contents = cookie_file.read()
-
-    stripped = contents.lstrip()
-    if stripped.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
-        return
-
-    raw_header = contents.strip()
-    if raw_header[:7].lower() == "cookie:":
-        raw_header = raw_header[7:].strip()
-    if not raw_header or "\n" in raw_header or "\r" in raw_header:
-        raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
-
-    cookies = []
-    for item in raw_header.split(";"):
-        item = item.strip()
-        if not item:
-            continue
-        name, separator, value = item.partition("=")
-        if (
-            not separator
-            or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
-            or any(char in value for char in "\t\r\n")
-        ):
-            raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
-        cookies.append((name, value))
-
-    if not cookies:
-        raise ValueError("Unsupported cookies.txt format; expected Netscape cookies or a single Cookie header")
-
-    with open(cookie_path, "w", encoding="utf-8", newline="\n") as cookie_file:
-        cookie_file.write("# Netscape HTTP Cookie File\n")
-        for name, value in cookies:
-            cookie_file.write(f".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n")
-
-
 def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
     need_cookies = bool(ck if ck is not None else use_cookies)
     o = {
@@ -1029,33 +1223,19 @@ def get_ydl_base_opts(use_cookies=False, ck=None, cookie_path=None):
         "nocheckcertificate": True,
         "remote_components": ["ejs:github"],
     }
-    target_cookie = cookie_path or COOKIES_FILE
-    if need_cookies and os.path.exists(target_cookie):
-        o["cookiefile"] = target_cookie
+    if need_cookies:
+        o["cookiesfrombrowser"] = ("firefox",)
     return o
 
 
 @contextmanager
 def open_ydl(use_cookies=False, extra_opts=None):
-    """Open YoutubeDL using a temporary copy of cookies.txt so yt-dlp never overwrites the original."""
-    tmp_cookie = None
-    try:
-        if use_cookies and os.path.exists(COOKIES_FILE):
-            fd, tmp_cookie = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
-            os.close(fd)
-            shutil.copyfile(COOKIES_FILE, tmp_cookie)
-            normalize_cookie_file(tmp_cookie)
-        opts = get_ydl_base_opts(use_cookies=use_cookies, cookie_path=tmp_cookie)
-        if extra_opts:
-            opts.update(extra_opts)
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            yield ydl
-    finally:
-        if tmp_cookie and os.path.exists(tmp_cookie):
-            try:
-                os.remove(tmp_cookie)
-            except OSError:
-                pass
+    """Open YoutubeDL, optionally loading the signed-in Firefox browser session."""
+    opts = get_ydl_base_opts(use_cookies=use_cookies)
+    if extra_opts:
+        opts.update(extra_opts)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        yield ydl
 
 
 def download_with_cookie_fallback(
@@ -1068,7 +1248,7 @@ def download_with_cookie_fallback(
     except Exception as err:
         if not should_fallback_to_cookies(err):
             raise
-        if use_cookies or not os.path.exists(COOKIES_FILE):
+        if use_cookies:
             if chat_id is not None:
                 notify_cookie_import_needed(chat_id, err, context_label)
             raise
@@ -1114,9 +1294,9 @@ def cookie_import_notice(context_label="", err=None):
     reason = "HTTP 403" if err is not None and is_http_403_error(err) else "perlu login/verifikasi"
     return (
         f"⚠️ YouTube menolak akses video{action} ({reason}).\n"
-        "Kirim file bernama cookies.txt sebagai Dokumen/File di chat pribadi bot "
-        "(jangan sebagai foto), tunggu konfirmasi file diperbarui, lalu kirim ulang link.\n"
-        "Jangan kirim isi cookies sebagai teks. Cookies baru belum tentu membuka video yang aksesnya dibatasi."
+        "yt-dlp memakai cookies dari profil Firefox di VPS. Pastikan akun YouTube sudah login "
+        "dan sesi masih aktif di Firefox, lalu coba lagi.\n"
+        "Jika pesan ini tetap muncul, periksa bahwa yt-dlp berjalan dengan user yang sama dan profil Firefox dapat dibaca."
     )
 
 
@@ -1134,13 +1314,6 @@ def extract_info_with_cookie_fallback(url, chat_id=None):
     except Exception as err:
         if not should_fallback_to_cookies(err):
             raise
-        if not os.path.exists(COOKIES_FILE):
-            if chat_id is not None and is_http_403_error(err):
-                notify_cookie_import_needed(chat_id, err, "memindai link")
-            elif is_cookie_auth_error(err):
-                notify_cookie_revoked(err, "Scan Link")
-            raise
-
         try:
             with open_ydl(use_cookies=True) as ydl:
                 return ydl.extract_info(url, download=False), True
@@ -1165,10 +1338,9 @@ def notify_cookie_revoked(err, context_label=""):
     try:
         bot.send_message(
             get_admin_notify_chat_id(),
-            f"⚠️ *Peringatan: `cookies.txt` Kedaluwarsa / Revoked*{ctx}\n\n"
-            f"YouTube menolak sesi cookies saat ini:\n`{safe_err(err, 220)}`\n\n"
-            f"👉 Ekspor ulang `cookies.txt`, lalu kirim sebagai Dokumen/File di chat pribadi bot (jangan sebagai foto). "
-            f"Setelah bot mengonfirmasi file diperbarui, kirim ulang link videonya.",
+            f"⚠️ *Peringatan: Sesi Firefox YouTube Ditolak*{ctx}\n\n"
+            f"YouTube menolak cookies dari profil Firefox saat ini:\n`{safe_err(err, 220)}`\n\n"
+            f"Pastikan akun masih login di Firefox dan profilnya dapat dibaca oleh user bot, lalu coba lagi.",
             parse_mode="Markdown",
         )
     except Exception:
@@ -1291,6 +1463,45 @@ def run_cmd(cmd):
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr[-600:] or "FFmpeg error")
     return proc.stdout
+
+
+def make_telegram_compatible_video(input_path, output_path):
+    """Encode a video as iOS-friendly MP4 (H.264 video and AAC audio)."""
+    run_cmd([
+        "ffmpeg", "-y", "-i", input_path,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", "-f", "mp4", output_path,
+    ])
+    return output_path
+
+
+def is_telegram_compatible_video(file_path):
+    """Return whether a file already meets the MP4/H.264/AAC iOS target."""
+    out = run_cmd([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=format_name:stream=codec_type,codec_name,pix_fmt",
+        "-of", "json", file_path,
+    ])
+    info = json.loads(out)
+    container_names = info.get("format", {}).get("format_name", "").split(",")
+    video_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+    audio_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    return (
+        "mp4" in container_names
+        and bool(video_streams)
+        and all(s.get("codec_name") == "h264" and s.get("pix_fmt") == "yuv420p" for s in video_streams)
+        and all(s.get("codec_name") == "aac" for s in audio_streams)
+    )
+
+
+def prepare_telegram_video(input_path, output_path):
+    """Reuse compatible downloads and transcode only when iOS compatibility requires it."""
+    if is_telegram_compatible_video(input_path):
+        return input_path
+    return make_telegram_compatible_video(input_path, output_path)
 
 
 def get_media_info(file_path):
@@ -1450,13 +1661,15 @@ def format_thumbnail_16_9(src_path, dst_path):
     ])
 
 
-def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thumb.jpg"):
+def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thumb.jpg", proxy_url=None):
+    sess = build_proxy_requests_session(proxy_url) if proxy_url else None
+    getter = sess if sess is not None else requests
     try:
         video_id_src = info.get("id")
         if not video_id_src:
             return None
         need_crop = False
-        resp = requests.get(f"https://i.ytimg.com/vi/{video_id_src}/maxresdefault.jpg", timeout=15)
+        resp = getter.get(f"https://i.ytimg.com/vi/{video_id_src}/maxresdefault.jpg", timeout=15)
         if resp.status_code != 200:
             need_crop = True
             for fb in [
@@ -1465,7 +1678,7 @@ def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thu
                 fallback_thumb_url,
             ]:
                 if fb:
-                    r = requests.get(fb, timeout=15)
+                    r = getter.get(fb, timeout=15)
                     if r.status_code == 200:
                         resp = r
                         break
@@ -1491,6 +1704,9 @@ def download_thumbnail_16_9(info, fallback_thumb_url, work_dir, output_name="thu
         return final_thumb
     except Exception:
         return None
+    finally:
+        if sess is not None:
+            sess.close()
 
 
 # ==============================================================================
@@ -2000,12 +2216,15 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
             if session.get("source_type") == "link":
                 set_queue_status(qid, "Mengunduh sumber")
                 update_status("📥 Menyiapkan unduhan video sumber...")
+                ch_proxy = get_channel_proxy(ch_id)
                 extra_opts = {
                     "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
                     "outtmpl": os.path.join(work_dir, f"{safe_title}.%(ext)s"),
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(update_status, "📥 Mengunduh video sumber")],
                 }
+                if ch_proxy:
+                    extra_opts["proxy"] = ch_proxy
                 download_with_cookie_fallback(
                     session["url"],
                     extra_opts,
@@ -2015,7 +2234,7 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                     on_cookie_retry=lambda: session.__setitem__("use_cookies", True),
                 )
                 src_video = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
-                thumb_path = download_thumbnail_16_9(session["info"], session.get("thumb_url"), work_dir, "thumb.jpg")
+                thumb_path = download_thumbnail_16_9(session["info"], session.get("thumb_url"), work_dir, "thumb.jpg", proxy_url=ch_proxy)
             else:
                 src_video = session["local_video_path"]
                 if not os.path.exists(src_video):
@@ -2302,6 +2521,115 @@ def render_channel_menu():
     return "\n".join(lines), mk
 
 
+def render_proxy_menu():
+    channels = load_channels()
+    clients = sync_oauth_clients()
+    lines = [
+        "🌐 *Kelola Proxy IP (Akun OAuth & Channel)*",
+        "_Atur proxy per akun Google OAuth (/0auth) atau khusus per channel._\n",
+    ]
+    mk = InlineKeyboardMarkup()
+    has_any_proxy = False
+
+    lines.append("🔑 *Proxy per Akun OAuth:*")
+    if not clients:
+        lines.append("_(Belum ada akun OAuth terdaftar.)_")
+    else:
+        for ok, entry in clients.items():
+            lbl = entry.get("label") or ok
+            oa_px = get_oauth_proxy(ok)
+            if oa_px:
+                has_any_proxy = True
+            icon = "🛡️" if oa_px else "🏠"
+            lines.append(f"{icon} *{escape_md(lbl)}* (`{ok}`)\n    └ `{escape_md(mask_proxy_url(oa_px))}`")
+            mk.row(InlineKeyboardButton(f"🔑 {icon} {lbl[:20]}", callback_data=f"px_oa|{ok}|0"))
+
+    lines.append("\n📺 *Proxy per Channel YouTube:*")
+    if not channels:
+        lines.append("_(Belum ada channel terhubung. Gunakan /addchannel.)_")
+    else:
+        for cid, ch in channels.items():
+            px, src = get_channel_proxy_info(cid)
+            if px:
+                has_any_proxy = True
+            icon = "🛡️" if px else "🏠"
+            src_note = ""
+            if src.startswith("oauth:"):
+                ok_id = src.split(":", 1)[1]
+                ok_lbl = clients.get(ok_id, {}).get("label") or ok_id
+                src_note = f" _(via OAuth {escape_md(ok_lbl)})_"
+            lines.append(f"{icon} *{escape_md(format_channel_label(ch))}*{src_note}\n    └ `{escape_md(mask_proxy_url(px))}`")
+            mk.row(InlineKeyboardButton(f"📺 {icon} {ch['title'][:20]}", callback_data=f"px_ch|{cid}|0"))
+
+    if has_any_proxy:
+        mk.row(InlineKeyboardButton("🧪 Tes Semua Proxy", callback_data="px_test_all|0|0"))
+    mk.row(InlineKeyboardButton("🔄 Refresh", callback_data="px_ref|0|0"))
+    return "\n".join(lines), mk
+
+
+def render_proxy_oauth_detail(oauth_key):
+    clients = sync_oauth_clients()
+    entry = clients.get(oauth_key)
+    if not entry:
+        return "❌ Akun OAuth tidak ditemukan.", InlineKeyboardMarkup()
+    lbl = entry.get("label") or oauth_key
+    oa_px = get_oauth_proxy(oauth_key)
+    status_txt = f"`{escape_md(mask_proxy_url(oa_px))}`" if oa_px else "`Langsung (IP VPS)`"
+    txt = (
+        f"🔑 *Proxy OAuth: {escape_md(lbl)}*\n\n"
+        f"• Status: {status_txt}\n"
+        f"• Cakupan: _Login awal (/addchannel), Refresh Token, & semua channel di OAuth ini_"
+    )
+    mk = InlineKeyboardMarkup()
+    mk.row(InlineKeyboardButton("✏️ Set / Ganti Proxy OAuth", callback_data=f"px_oa_set|{oauth_key}|0"))
+    if oa_px:
+        mk.row(
+            InlineKeyboardButton("🧪 Tes Koneksi IP", callback_data=f"px_oa_test|{oauth_key}|0"),
+            InlineKeyboardButton("🗑 Hapus (Pakai IP VPS)", callback_data=f"px_oa_del|{oauth_key}|0"),
+        )
+    mk.row(
+        InlineKeyboardButton("⬅️ Menu Proxy", callback_data="px_ref|0|0"),
+        InlineKeyboardButton("🔑 Detail OAuth", callback_data=f"oa_view|{oauth_key}|0"),
+    )
+    return txt, mk
+
+
+def render_proxy_channel_detail(cid):
+    channels = load_channels()
+    ch = channels.get(cid)
+    if not ch:
+        return "❌ Channel tidak ditemukan.", InlineKeyboardMarkup()
+    px, src = get_channel_proxy_info(cid)
+    status_txt = f"`{escape_md(mask_proxy_url(px))}`" if px else "`Langsung (IP VPS)`"
+    src_note = ""
+    oa_key = ""
+    if src.startswith("oauth:"):
+        oa_key = src.split(":", 1)[1]
+        oa_lbl = bot_config.get("oauth_clients", {}).get(oa_key, {}).get("label") or oa_key
+        src_note = f"\n• Sumber: _Mengikuti proxy OAuth *{escape_md(oa_lbl)}*_"
+    elif src == "channel":
+        src_note = "\n• Sumber: _Override khusus channel_"
+    txt = (
+        f"🌐 *Proxy Channel: {escape_md(format_channel_label(ch))}*\n\n"
+        f"• Status: {status_txt}{src_note}\n"
+        f"• Cakupan: _YouTube Data API v3, Refresh Token, & Download Sumber_"
+    )
+    mk = InlineKeyboardMarkup()
+    mk.row(InlineKeyboardButton("✏️ Set / Ganti Proxy Channel", callback_data=f"px_set|{cid}|0"))
+    if src == "channel":
+        mk.row(
+            InlineKeyboardButton("🧪 Tes Koneksi IP", callback_data=f"px_test|{cid}|0"),
+            InlineKeyboardButton("🗑 Hapus Override Channel", callback_data=f"px_del|{cid}|0"),
+        )
+    elif px:
+        mk.row(
+            InlineKeyboardButton("🧪 Tes Koneksi IP", callback_data=f"px_test|{cid}|0"),
+            InlineKeyboardButton("🔑 Atur Proxy OAuth", callback_data=f"px_oa|{oa_key}|0"),
+        )
+    mk.row(InlineKeyboardButton("⬅️ Kembali ke Menu Proxy", callback_data="px_ref|0|0"))
+    return txt, mk
+
+
 def _format_oauth_limit(max_ch):
     return f"{max_ch} ch" if max_ch and max_ch > 0 else "∞"
 
@@ -2334,10 +2662,15 @@ def render_oauth_menu():
             else:
                 badge = "✅ Aktif"
             lim_txt = f"{used_cnt}/{max_ch}" if max_ch > 0 else f"{used_cnt}/∞"
+            px_fn = globals().get("get_oauth_proxy")
+            oa_px = px_fn(ok) if callable(px_fn) else str(bot_config.get("oauth_proxies", {}).get(ok, "") or "").strip()
+            mask_fn = globals().get("mask_proxy_url")
+            px_disp = mask_fn(oa_px) if callable(mask_fn) else oa_px
+            px_line = f"\n  🌐 Proxy: `{escape_md(px_disp)}`" if oa_px else ""
             lines.append(
                 f"• *{escape_md(label)}* (`{pk}`) — {badge}\n"
                 f"  📺 Slot: `{lim_txt}` | 📈 Kuota ({today_pt} PT): `{q_used:,}/10,000`\n"
-                f"  📄 File: `{escape_md(entry.get('file', '-'))}`"
+                f"  📄 File: `{escape_md(entry.get('file', '-'))}`{px_line}"
             )
             if used_chs:
                 ch_names = ", ".join(escape_md(c.get("title", c["id"])) for c in used_chs[:5])
@@ -2378,12 +2711,17 @@ def render_oauth_detail(oauth_key):
     else:
         st_txt = "✅ Aktif"
 
+    px_fn = globals().get("get_oauth_proxy")
+    oa_px = px_fn(oauth_key) if callable(px_fn) else str(bot_config.get("oauth_proxies", {}).get(oauth_key, "") or "").strip()
+    mask_fn = globals().get("mask_proxy_url")
+    px_disp = mask_fn(oa_px) if callable(mask_fn) else (oa_px or "Langsung (IP VPS)")
     lim_label = f"{max_ch} channel" if max_ch > 0 else "Unlimited (tanpa batas)"
     lines = [
         f"🔑 *Detail OAuth — {escape_md(entry.get('label') or oauth_key)}*\n",
         f"• Status: {st_txt}",
         f"• Project Key: `{pk}`",
         f"• File: `{escape_md(entry.get('file', '-'))}`",
+        f"• Proxy IP: `{escape_md(px_disp)}`",
         f"• Slot Channel: `{used_cnt}` terpakai / `{lim_label}`",
         f"• Kuota ({today_pt} PT): `{q_used:,}/10,000` unit",
     ]
@@ -2397,6 +2735,7 @@ def render_oauth_detail(oauth_key):
         InlineKeyboardButton("🔢 Set Limit Channel", callback_data=f"oa_limm|{oauth_key}|0"),
         InlineKeyboardButton("✏️ Ubah Label", callback_data=f"oa_lbl|{oauth_key}|0"),
     )
+    mk.row(InlineKeyboardButton("🌐 Atur Proxy OAuth", callback_data=f"px_oa|{oauth_key}|0"))
     tog_lbl = "⏸ Nonaktifkan" if enabled else "▶️ Aktifkan"
     mk.row(
         InlineKeyboardButton(tog_lbl, callback_data=f"oa_tog|{oauth_key}|0"),
@@ -2601,12 +2940,11 @@ def cmd_start(message):
     uid = message.from_user.id
     if is_admin_id(uid):
         channels = load_channels()
-        status_cookie = "✅ Aktif" if os.path.exists(COOKIES_FILE) else "⚠️ Belum ada"
         teks = (
             "🤖 *YouTube Downloader & Auto-Uploader Bot (Admin)*\n\n"
             "• Kirim **Link YouTube** untuk *Download* atau *Auto-Edit & Upload*.\n"
             "• Kirim langsung **Video Mentahan (hingga 2 GB)** untuk Auto-Edit & Upload.\n"
-            "• Kirim `cookies.txt` kapan saja untuk memperbarui sesi unduhan.\n\n"
+            "• Cookies YouTube dibaca otomatis dari profil Firefox di VPS.\n\n"
             "*Menu Utama:*\n"
             "• `/channel` | `/addchannel` | `/0auth` — Multi-Channel & Multi-OAuth\n"
             "• `/aset` — Kelola Intro, Outro & Overlay PNG per channel\n"
@@ -2614,7 +2952,7 @@ def cmd_start(message):
             "• `/jadwal` — Cek jadwal tayang, antrean & komentar tertahan\n"
             "• `/komen` | `/setkomen` — Kirim komentar & template auto-komen\n"
             "• `/status` | `/setdeskripsi` | `/listuser` | `/update_bot` | `/restart`\n\n"
-            f"🍪 Cookies: {status_cookie} | 📺 Channel: `{len(channels)}` terdaftar"
+            f"🍪 Cookies YouTube: `Firefox` | 📺 Channel: `{len(channels)}` terdaftar"
         )
         bot.reply_to(message, teks, parse_mode="Markdown")
         return
@@ -2668,6 +3006,14 @@ def cmd_channel(message):
     if not is_admin_id(message.from_user.id):
         return
     txt, mk = render_channel_menu()
+    bot.reply_to(message, txt, parse_mode="Markdown", reply_markup=mk)
+
+
+@bot.message_handler(commands=["proxy"])
+def cmd_proxy(message):
+    if not is_admin_id(message.from_user.id):
+        return
+    txt, mk = render_proxy_menu()
     bot.reply_to(message, txt, parse_mode="Markdown", reply_markup=mk)
 
 
@@ -2939,7 +3285,7 @@ def cmd_status(message):
         f"📺 Channel Terhubung: `{len(channels)}` channel\n"
         f"🔑 Akun OAuth: `{len(oauth_clients)}` terdaftar\n"
         f"👥 Teman Diizinkan: `{len(bot_config['allowed_users'])}` orang\n"
-        f"🍪 Cookies: `{'Aktif' if os.path.exists(COOKIES_FILE) else 'Belum ada'}`\n"
+        f"🍪 Cookies YouTube: `Firefox`\n"
         f"🌐 Bot API: `{api_mode_txt}`{quota_txt}"
     )
     bot.reply_to(message, teks, parse_mode="Markdown")
@@ -3463,15 +3809,6 @@ def handle_media(message):
         ).start()
         return
 
-    # 1. Update cookies.txt kapan saja (Khusus Admin)
-    if message.document and message.document.file_name == "cookies.txt":
-        if not is_admin_id(uid):
-            return
-        download_tg_file(message.document.file_id, COOKIES_FILE)
-        os.chmod(COOKIES_FILE, 0o600)
-        bot.reply_to(message, "✅ File `cookies.txt` berhasil diperbarui!", parse_mode="Markdown")
-        return
-
     # 1b. Upload file client_secret*.json untuk Multi-OAuth /0auth (Khusus Admin)
     doc_fname = (message.document.file_name or "") if message.document else ""
     is_oauth_json_upload = bool(
@@ -3796,11 +4133,17 @@ def handle_pending_text(message):
                 bot.reply_to(message, "❌ Parameter `code=` tidak ditemukan. Pastikan salin seluruh URL dari address bar browser.", parse_mode="Markdown")
                 return
             flow = state["flow"]
+            oauth_key = state.get("oauth_key")
+            oauth_proxy = get_oauth_proxy(oauth_key)
+            if oauth_proxy:
+                req_url = "socks5h://" + oauth_proxy[len("socks5://"):] if oauth_proxy.startswith("socks5://") else oauth_proxy
+                flow.oauth2session.proxies.update({"http": req_url, "https": req_url})
             flow.fetch_token(code=code)
             creds = flow.credentials
-            meta = fetch_channel_metadata_from_creds(creds)
+            meta = fetch_channel_metadata_from_creds(creds, proxy_url=oauth_proxy)
+            if oauth_key:
+                meta["oauth_key"] = oauth_key
             cid = meta["id"]
-            oauth_key = state.get("oauth_key")
             pending_input.pop(pkey, None)
             safe_delete(chat_id, state.get("prompt_msg_id"))
 
@@ -3827,7 +4170,8 @@ def handle_pending_text(message):
                 if not bot_config.get("default_channel"):
                     bot_config["default_channel"] = cid
                     save_config(bot_config)
-                bot.reply_to(message, f"✅ Channel berhasil ditambahkan!\n📺 *{escape_md(format_channel_label(meta))}*", parse_mode="Markdown")
+                px_info = f"\n🌐 Proxy OAuth: `{escape_md(mask_proxy_url(oauth_proxy))}`" if oauth_proxy else ""
+                bot.reply_to(message, f"✅ Channel berhasil ditambahkan!\n📺 *{escape_md(format_channel_label(meta))}*{px_info}", parse_mode="Markdown")
             else:
                 full_name = f"{message.from_user.first_name or ''} {message.from_user.last_name or ''}".strip() or "Teman"
                 username = f"@{message.from_user.username}" if message.from_user.username else "-"
@@ -3937,6 +4281,90 @@ def handle_pending_text(message):
         else:
             set_channel_template(tch, "desc", text)
             bot.reply_to(message, "✅ Template deskripsi berhasil disimpan!")
+        return
+
+    # 3b. Atur Proxy IP Per Channel - Khusus Admin
+    if state["type"] == "set_channel_proxy":
+        if not is_admin_id(uid):
+            return
+        cid = state.get("channel_id", "")
+        safe_delete(chat_id, message.message_id)
+        if text.lower() in ("hapus", "off", "none", "reset", "-"):
+            pending_input.pop(pkey, None)
+            safe_delete(chat_id, state.get("prompt_msg_id"))
+            set_channel_proxy(cid, "")
+            txt, mk = render_proxy_channel_detail(cid)
+            bot.send_message(chat_id, "✅ Proxy channel dihapus (kembali ke IP VPS).\n\n" + txt, parse_mode="Markdown", reply_markup=mk)
+            return
+        try:
+            normalized = normalize_proxy_url(text)
+        except ValueError as err:
+            bot.send_message(
+                chat_id,
+                f"❌ `{escape_md(str(err))}`\n\n"
+                f"Kirim ulang dengan format:\n"
+                f"• `http://user:pass@ip:port`\n"
+                f"• `socks5://user:pass@ip:port`\n"
+                f"• `ip:port:user:pass`\n"
+                f"Atau ketik `hapus` / `/batal`.",
+                parse_mode="Markdown",
+            )
+            return
+        pending_input.pop(pkey, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        set_channel_proxy(cid, normalized)
+        mk = InlineKeyboardMarkup()
+        mk.row(InlineKeyboardButton("🧪 Tes Koneksi Sekarang", callback_data=f"px_test|{cid}|0"))
+        mk.row(InlineKeyboardButton("⬅️ Menu Proxy", callback_data="px_ref|0|0"))
+        bot.send_message(
+            chat_id,
+            f"✅ Proxy channel disimpan:\n`{escape_md(mask_proxy_url(normalized))}`\n"
+            f"_(Pesan kredensial Anda telah dihapus otomatis demi keamanan)_",
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
+        return
+
+    # 3c. Atur Proxy IP Per Akun OAuth - Khusus Admin
+    if state["type"] == "set_oauth_proxy":
+        if not is_admin_id(uid):
+            return
+        oauth_key = state.get("oauth_key", "")
+        safe_delete(chat_id, message.message_id)
+        if text.lower() in ("hapus", "off", "none", "reset", "-"):
+            pending_input.pop(pkey, None)
+            safe_delete(chat_id, state.get("prompt_msg_id"))
+            set_oauth_proxy(oauth_key, "")
+            txt, mk = render_proxy_oauth_detail(oauth_key)
+            bot.send_message(chat_id, "✅ Proxy OAuth dihapus (kembali ke IP VPS).\n\n" + txt, parse_mode="Markdown", reply_markup=mk)
+            return
+        try:
+            normalized = normalize_proxy_url(text)
+        except ValueError as err:
+            bot.send_message(
+                chat_id,
+                f"❌ `{escape_md(str(err))}`\n\n"
+                f"Kirim ulang dengan format:\n"
+                f"• `socks5://user:pass@ip:port`\n"
+                f"• `http://user:pass@ip:port`\n"
+                f"• `ip:port:user:pass`\n"
+                f"Atau ketik `hapus` / `/batal`.",
+                parse_mode="Markdown",
+            )
+            return
+        pending_input.pop(pkey, None)
+        safe_delete(chat_id, state.get("prompt_msg_id"))
+        set_oauth_proxy(oauth_key, normalized)
+        mk = InlineKeyboardMarkup()
+        mk.row(InlineKeyboardButton("🧪 Tes Koneksi Sekarang", callback_data=f"px_oa_test|{oauth_key}|0"))
+        mk.row(InlineKeyboardButton("⬅️ Menu Proxy", callback_data="px_ref|0|0"))
+        bot.send_message(
+            chat_id,
+            f"✅ Proxy OAuth disimpan:\n`{escape_md(mask_proxy_url(normalized))}`\n"
+            f"_(Pesan kredensial Anda telah dihapus otomatis demi keamanan)_",
+            parse_mode="Markdown",
+            reply_markup=mk,
+        )
         return
 
     # 4. Template Komentar Otomatis (Global atau Per Channel) - Khusus Admin
@@ -4249,6 +4677,7 @@ def handle_callback(call):
     if action in (
         "ch_def", "ch_del", "ch_add", "ch_ref", "ch_health",
         "oa_open", "oa_list", "oa_view", "oa_add", "oa_limm", "oa_lim", "oa_limc", "oa_lbl", "oa_tog", "oa_dela", "oa_delc", "oa_pick", "oa_blk",
+        "px_ref", "px_oa", "px_oa_set", "px_oa_del", "px_oa_test", "px_ch", "px_set", "px_del", "px_test", "px_test_all",
         "tmpl_pick", "pcm_list", "pcm_edit", "pcm_del", "pcm_clr", "as_ch", "as_set", "as_clr", "as_back", "pod_ch", "pod_new", "pod_back", "jdw", "cmt_ch",
     ):
         if not is_admin_id(uid):
@@ -4367,6 +4796,8 @@ def handle_callback(call):
             clients = sync_oauth_clients(save_if_changed=False)
             entry = clients.pop(param, None)
             if entry:
+                if isinstance(bot_config.get("oauth_proxies"), dict):
+                    bot_config["oauth_proxies"].pop(param, None)
                 fname = entry.get("file", "")
                 if fname:
                     fp = os.path.join(BASE_DIR, fname)
@@ -4417,6 +4848,9 @@ def handle_callback(call):
             channels = load_channels()
             channels.pop(param, None)
             save_channels(channels)
+            if isinstance(bot_config.get("channel_proxies"), dict) and param in bot_config["channel_proxies"]:
+                bot_config["channel_proxies"].pop(param, None)
+                save_config(bot_config)
             tp = os.path.join(TOKENS_DIR, f"{param}.json")
             if os.path.exists(tp):
                 os.remove(tp)
@@ -4430,7 +4864,13 @@ def handle_callback(call):
             for cid in list(channels.keys()):
                 try:
                     creds = Credentials.from_authorized_user_file(os.path.join(TOKENS_DIR, f"{cid}.json"), SCOPES)
-                    channels[cid] = fetch_channel_metadata_from_creds(creds)
+                    old_ch = channels.get(cid, {})
+                    fresh = fetch_channel_metadata_from_creds(creds, channel_id=cid)
+                    if old_ch.get("oauth_key"):
+                        fresh["oauth_key"] = old_ch["oauth_key"]
+                    if old_ch.get("owner_id"):
+                        fresh["owner_id"] = old_ch["owner_id"]
+                    channels[cid] = fresh
                 except Exception:
                     pass
             save_channels(channels)
@@ -4453,13 +4893,15 @@ def handle_callback(call):
                     try:
                         creds = Credentials.from_authorized_user_file(tp, SCOPES)
                         if creds.expired and creds.refresh_token:
-                            creds.refresh(Request())
+                            refresh_creds_for_channel(creds, cid)
                             with open(tp, "w", encoding="utf-8") as f:
                                 f.write(creds.to_json())
-                        yt = build("youtube", "v3", credentials=creds)
+                        yt = build_youtube_client(creds, cid)
                         yt.channels().list(part="id", mine=True).execute()
                         pk = get_channel_client_key(cid)
-                        lines.append(f"✅ {lbl} — `Aktif` (Project: `{pk}`)")
+                        px = get_channel_proxy(cid)
+                        px_note = f" | Proxy: `{escape_md(mask_proxy_url(px))}`" if px else ""
+                        lines.append(f"✅ {lbl} — `Aktif` (Project: `{pk}`){px_note}")
                     except Exception as e:
                         lines.append(f"❌ {lbl} — `{safe_err(e, 90)}` _(perlu /addchannel ulang)_")
                 mk = InlineKeyboardMarkup()
@@ -4467,6 +4909,162 @@ def handle_callback(call):
                 bot.edit_message_text("\n".join(lines), chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
 
             threading.Thread(target=_check_tokens, daemon=True).start()
+            return
+        if action == "px_ref":
+            bot.answer_callback_query(call.id, "🔄 Menu proxy")
+            txt, mk = render_proxy_menu()
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "px_oa":
+            bot.answer_callback_query(call.id, "Detail proxy OAuth")
+            txt, mk = render_proxy_oauth_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "px_oa_set":
+            bot.answer_callback_query(call.id, "Kirim alamat proxy OAuth")
+            clients = sync_oauth_clients(save_if_changed=False)
+            oa_lbl = clients.get(param, {}).get("label") or param
+            sent = bot.send_message(
+                chat_id,
+                f"🔑 *Atur Proxy OAuth: {escape_md(oa_lbl)}*\n\n"
+                f"Kirim proxy dengan salah satu format berikut:\n"
+                f"• `socks5://user:pass@ip:port`\n"
+                f"• `http://user:pass@ip:port`\n"
+                f"• `ip:port:user:pass` atau `ip:port`\n\n"
+                f"Ketik `hapus` untuk kembali memakai IP VPS, atau `/batal`.",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {
+                "type": "set_oauth_proxy",
+                "oauth_key": param,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
+        if action == "px_oa_del":
+            set_oauth_proxy(param, "")
+            bot.answer_callback_query(call.id, "🗑 Proxy OAuth dihapus")
+            txt, mk = render_proxy_oauth_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "px_oa_test":
+            px = get_oauth_proxy(param)
+            if not px:
+                bot.answer_callback_query(call.id, "OAuth ini belum memakai proxy.", show_alert=True)
+                return
+            bot.answer_callback_query(call.id, "🧪 Mengecek IP proxy OAuth...")
+            bot.edit_message_text(
+                f"⏳ *Menguji koneksi proxy OAuth...*\n`{escape_md(mask_proxy_url(px))}`",
+                chat_id, bot_msg_id, parse_mode="Markdown",
+            )
+
+            def _run_px_oa_test():
+                ok, res = test_channel_proxy(px)
+                clients = sync_oauth_clients(save_if_changed=False)
+                oa_lbl = clients.get(param, {}).get("label") or param
+                badge = "✅ *Proxy OAuth Terhubung!*" if ok else "❌ *Gagal Konek ke Proxy OAuth*"
+                mk = InlineKeyboardMarkup()
+                mk.row(InlineKeyboardButton("🔄 Detail Proxy OAuth", callback_data=f"px_oa|{param}|0"))
+                mk.row(InlineKeyboardButton("⬅️ Menu Proxy", callback_data="px_ref|0|0"))
+                bot.edit_message_text(
+                    f"{badge}\n\n🔑 *{escape_md(oa_lbl)}*\n"
+                    f"• Proxy: `{escape_md(mask_proxy_url(px))}`\n"
+                    f"• Hasil IP: `{escape_md(res)}`",
+                    chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk,
+                )
+
+            threading.Thread(target=_run_px_oa_test, daemon=True).start()
+            return
+        if action == "px_ch":
+            bot.answer_callback_query(call.id, "Detail proxy")
+            txt, mk = render_proxy_channel_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "px_set":
+            bot.answer_callback_query(call.id, "Kirim alamat proxy")
+            channels = load_channels()
+            ch_lbl = format_channel_label(channels.get(param, {"title": param}))
+            sent = bot.send_message(
+                chat_id,
+                f"🌐 *Atur Proxy — {escape_md(ch_lbl)}*\n\n"
+                f"Kirim proxy dengan salah satu format berikut:\n"
+                f"• `http://user:pass@ip:port`\n"
+                f"• `socks5://user:pass@ip:port`\n"
+                f"• `ip:port:user:pass` atau `ip:port`\n\n"
+                f"Ketik `hapus` untuk kembali memakai IP VPS, atau `/batal`.",
+                parse_mode="Markdown",
+            )
+            pending_input[pi_key(chat_id, uid)] = {
+                "type": "set_channel_proxy",
+                "channel_id": param,
+                "prompt_msg_id": sent.message_id,
+            }
+            return
+        if action == "px_del":
+            set_channel_proxy(param, "")
+            bot.answer_callback_query(call.id, "🗑 Proxy channel dihapus")
+            txt, mk = render_proxy_channel_detail(param)
+            bot.edit_message_text(txt, chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+            return
+        if action == "px_test":
+            px = get_channel_proxy(param)
+            if not px:
+                bot.answer_callback_query(call.id, "Channel ini belum memakai proxy.", show_alert=True)
+                return
+            bot.answer_callback_query(call.id, "🧪 Mengecek IP proxy...")
+            bot.edit_message_text(
+                f"⏳ *Menguji koneksi proxy...*\n`{escape_md(mask_proxy_url(px))}`",
+                chat_id, bot_msg_id, parse_mode="Markdown",
+            )
+
+            def _run_px_test():
+                ok, res = test_channel_proxy(px)
+                channels = load_channels()
+                ch_lbl = format_channel_label(channels.get(param, {"title": param}))
+                badge = "✅ *Proxy Terhubung!*" if ok else "❌ *Gagal Konek ke Proxy*"
+                mk = InlineKeyboardMarkup()
+                mk.row(InlineKeyboardButton("🔄 Detail Channel", callback_data=f"px_ch|{param}|0"))
+                mk.row(InlineKeyboardButton("⬅️ Menu Proxy", callback_data="px_ref|0|0"))
+                bot.edit_message_text(
+                    f"{badge}\n\n📺 *{escape_md(ch_lbl)}*\n"
+                    f"• Proxy: `{escape_md(mask_proxy_url(px))}`\n"
+                    f"• Hasil IP: `{escape_md(res)}`",
+                    chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk,
+                )
+
+            threading.Thread(target=_run_px_test, daemon=True).start()
+            return
+        if action == "px_test_all":
+            bot.answer_callback_query(call.id, "🧪 Menguji semua proxy...")
+            bot.edit_message_text("⏳ *Menguji semua proxy OAuth & channel terdaftar...*", chat_id, bot_msg_id, parse_mode="Markdown")
+
+            def _run_px_all():
+                clients = sync_oauth_clients(save_if_changed=False)
+                channels = load_channels()
+                lines = ["🧪 *Hasil Tes Proxy (OAuth & Channel)*\n", "🔑 *Akun OAuth:*"]
+                for ok_key, entry in clients.items():
+                    lbl = escape_md(entry.get("label") or ok_key)
+                    oa_px = get_oauth_proxy(ok_key)
+                    if not oa_px:
+                        lines.append(f"🏠 {lbl} - `Langsung (IP VPS)`")
+                        continue
+                    ok, res = test_channel_proxy(oa_px)
+                    icon = "✅" if ok else "❌"
+                    lines.append(f"{icon} {lbl} - `{escape_md(res)}`")
+                lines.append("\n📺 *Channel YouTube:*")
+                for cid, ch in channels.items():
+                    px = get_channel_proxy(cid)
+                    lbl = escape_md(format_channel_label(ch))
+                    if not px:
+                        lines.append(f"🏠 {lbl} - `Langsung (IP VPS)`")
+                        continue
+                    ok, res = test_channel_proxy(px)
+                    icon = "✅" if ok else "❌"
+                    lines.append(f"{icon} {lbl} - `{escape_md(res)}`")
+                mk = InlineKeyboardMarkup()
+                mk.row(InlineKeyboardButton("⬅️ Kembali ke Menu Proxy", callback_data="px_ref|0|0"))
+                bot.edit_message_text("\n".join(lines), chat_id, bot_msg_id, parse_mode="Markdown", reply_markup=mk)
+
+            threading.Thread(target=_run_px_all, daemon=True).start()
             return
         if action == "tmpl_pick":
             kind, tch = param, msg_id
@@ -4924,6 +5522,7 @@ def handle_callback(call):
                 update_status(f"📥 Mengunduh Video {height}p...", keep_markup=False)
                 extra_opts = {
                     "format": f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]",
+                    "format_sort": ["vcodec:h264", "acodec:m4a", "ext:mp4"],
                     "outtmpl": os.path.join(work_dir, f"{safe_title}_{height}p.%(ext)s"),
                     "merge_output_format": "mp4",
                     "progress_hooks": [make_progress_hook(lambda t: update_status(t, False), f"📥 Mengunduh {height}p")],
@@ -4932,7 +5531,10 @@ def handle_callback(call):
                     url, extra_opts, session.get("use_cookies", False),
                     chat_id=chat_id, context_label="unduh media",
                 )
-                file_path = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
+                source_path = find_downloaded_file(work_dir, (".mp4", ".mkv", ".webm"))
+                update_status("⚙️ Menyiapkan format video untuk iPhone (konversi hanya jika diperlukan)...", keep_markup=False)
+                output_path = os.path.join(work_dir, f"{safe_title}_{height}p_ios.mp4")
+                file_path = prepare_telegram_video(source_path, output_path)
                 sz = format_size(os.path.getsize(file_path))
                 stop_ev, anim_t = start_telegram_upload_animation(chat_id, lambda t: update_status(t, False), f"📤 Mengunggah Video {height}p ({sz})...", "upload_video")
                 try:
