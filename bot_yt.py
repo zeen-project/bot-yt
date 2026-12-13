@@ -198,6 +198,7 @@ channels_lock = threading.Lock()
 comments_lock = threading.Lock()
 quota_lock = threading.Lock()
 task_lock = threading.Lock()
+state_lock = threading.RLock()
 task_semaphore = threading.Semaphore(MAX_CONCURRENT)
 active_tasks = 0
 queued_tasks = 0
@@ -824,16 +825,23 @@ def cleanup_orphan_dirs():
 
 def cleanup_expired_state():
     now = time.time()
-    for key in [k for k, v in list(user_sessions.items()) if now - v.get("created_at", now) > SESSION_TTL_SEC]:
-        sess = user_sessions.pop(key, None)
-        if sess and sess.get("source_dir"):
-            shutil.rmtree(sess["source_dir"], ignore_errors=True)
-    for key in [k for k, v in list(preview_jobs.items()) if now - v.get("created_at", now) > SESSION_TTL_SEC]:
-        job = preview_jobs.pop(key, None)
-        if job:
-            shutil.rmtree(job.get("work_dir", ""), ignore_errors=True)
-            if job.get("source_dir_to_clean"):
-                shutil.rmtree(job["source_dir_to_clean"], ignore_errors=True)
+    expired_sessions = []
+    expired_jobs = []
+    with state_lock:
+        for key in [k for k, v in list(user_sessions.items()) if now - v.get("created_at", now) > SESSION_TTL_SEC]:
+            sess = user_sessions.pop(key, None)
+            if sess and sess.get("source_dir"):
+                expired_sessions.append(sess["source_dir"])
+        for key in [k for k, v in list(preview_jobs.items()) if now - v.get("created_at", now) > SESSION_TTL_SEC]:
+            job = preview_jobs.pop(key, None)
+            if job:
+                expired_jobs.append(job)
+    for src_dir in expired_sessions:
+        shutil.rmtree(src_dir, ignore_errors=True)
+    for job in expired_jobs:
+        shutil.rmtree(job.get("work_dir", ""), ignore_errors=True)
+        if job.get("source_dir_to_clean"):
+            shutil.rmtree(job["source_dir_to_clean"], ignore_errors=True)
 
 
 def save_config(cfg):
@@ -1413,7 +1421,7 @@ def parse_seo_text(raw_text, extra_tags=None):
     }
 
 
-def sanitize_yt_metadata(session):
+def sanitize_yt_metadata(session, channel_id=None):
     extra_tags = ["Higgs Games Island", "Higgs Domino"] if session.get("game_preset") == "hgi" else []
 
     if session.get("seo_data"):
@@ -1432,7 +1440,7 @@ def sanitize_yt_metadata(session):
     if len(title) > 100:
         title = title[:97] + "..."
 
-    ch_id = session.get("channel_id") or ""
+    ch_id = channel_id if channel_id is not None else (session.get("channel_id") or "")
     if session.get("use_template_desc"):
         tmpl_desc = get_channel_template(ch_id, "desc")
         raw_desc = render_template_vars(tmpl_desc, title, ch_id) if tmpl_desc else (info.get("description") or "")
@@ -1964,13 +1972,99 @@ def build_download_markup(session, msg_id, show_back=True):
     return markup
 
 
+def get_session_target_channels(session, channels):
+    owner_id = session.get("owner_id", ADMIN_ID)
+    raw = session.get("target_channels")
+    targets = []
+    if isinstance(raw, list):
+        for cid in raw:
+            if cid in channels and cid not in targets:
+                targets.append(cid)
+    if not targets:
+        ch_id = session.get("channel_id")
+        if ch_id not in channels:
+            ch_id = (
+                bot_config.get("default_channel")
+                if (is_admin_id(owner_id) and bot_config.get("default_channel") in channels)
+                else next(iter(channels.keys()), "")
+            )
+        if ch_id and ch_id in channels:
+            targets = [ch_id]
+    session["target_channels"] = targets
+    session["channel_id"] = targets[0] if targets else ""
+    if len(targets) > 1:
+        session["playlist_id"] = None
+        session["playlist_title"] = None
+    return targets
+
+
+def get_channel_assets_signature(channel_id, edit_mode):
+    if edit_mode == "raw":
+        return ("raw",)
+    adir = get_channel_assets_dir(channel_id)
+    names = ("overlay.png",) if edit_mode == "overlay" else ("intro.mp4", "overlay.png", "outro.mp4")
+    sig = [edit_mode]
+    for fn in names:
+        fp = os.path.join(adir, fn)
+        if os.path.exists(fp):
+            st = os.stat(fp)
+            sig.append((fn, st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+        else:
+            sig.append((fn, None, None))
+    return tuple(sig)
+
+
+def build_channel_picker_markup(session, msg_id):
+    owner_id = session.get("owner_id", ADMIN_ID)
+    channels = get_accessible_channels(owner_id)
+    cids = list(channels.keys())
+    session["picker_cids"] = cids
+    selected = set(get_session_target_channels(session, channels))
+
+    markup = InlineKeyboardMarkup()
+    for idx, cid in enumerate(cids):
+        mark = "✅" if cid in selected else "⬜"
+        lbl = format_channel_label(channels[cid])
+        markup.row(
+            InlineKeyboardButton(f"{mark} {lbl[:34]}", callback_data=f"tog_ch|{idx}|{msg_id}")
+        )
+
+    if len(cids) > 1:
+        all_selected = len(selected) == len(cids)
+        tog_lbl = "🧹 Sisakan 1" if all_selected else "☑️ Pilih Semua"
+        markup.row(
+            InlineKeyboardButton(tog_lbl, callback_data=f"tog_all|0|{msg_id}"),
+            InlineKeyboardButton(f"➡️ Lanjut ({len(selected)} ch)", callback_data=f"ch_done|0|{msg_id}"),
+        )
+    else:
+        markup.row(
+            InlineKeyboardButton(f"➡️ Lanjut ({len(selected)} ch)", callback_data=f"ch_done|0|{msg_id}"),
+        )
+
+    if session.get("source_type") == "link":
+        markup.row(InlineKeyboardButton("⬅️ Kembali ke Menu Utama", callback_data=f"menu_main|0|{msg_id}"))
+    return markup
+
+
+def get_channel_picker_text(session):
+    owner_id = session.get("owner_id", ADMIN_ID)
+    channels = get_accessible_channels(owner_id)
+    selected = get_session_target_channels(session, channels)
+    if not channels:
+        return "📺 *Pilih Channel Tujuan Upload*\n\n⚠️ Belum ada channel terhubung. Gunakan `/addchannel`."
+    names = ", ".join(f"`{escape_md(channels[cid]['title'])}`" for cid in selected if cid in channels)
+    return (
+        f"📺 *Pilih Channel Tujuan Upload*\n"
+        f"Tap untuk mencentang satu atau beberapa channel sekaligus.\n\n"
+        f"Terpilih (*{len(selected)}/{len(channels)}*): {names}"
+    )
+
+
 def build_upload_markup(session, msg_id):
     owner_id = session.get("owner_id", ADMIN_ID)
     channels = get_accessible_channels(owner_id)
-    ch_id = session.get("channel_id")
-    if ch_id not in channels:
-        ch_id = bot_config.get("default_channel") if (is_admin_id(owner_id) and bot_config.get("default_channel") in channels) else next(iter(channels.keys()), "")
-    session["channel_id"] = ch_id
+    targets = get_session_target_channels(session, channels)
+    ch_id = targets[0] if targets else ""
     ch_title = channels[ch_id]["title"] if ch_id in channels else "Belum ada"
 
     edit_mode = session.get("edit_mode", "raw")
@@ -1980,18 +2074,23 @@ def build_upload_markup(session, msg_id):
         cat_name = "Gaming (HGI)"
 
     seo_lbl = "✅ SEO.txt" if session.get("seo_data") else (
-        "Template" if (session.get("use_template_desc") and get_channel_template(ch_id, "desc")) else "Asli"
+        "Template" if (session.get("use_template_desc") and any(get_channel_template(cid, "desc") for cid in targets)) else "Asli"
     )
-    pl_lbl = session.get("playlist_title") or "Tidak ada"
+    pl_lbl = "Khusus 1 ch" if len(targets) > 1 else (session.get("playlist_title") or "Tidak ada")
 
     cmt_val = session.get("comment_text")
     if cmt_val is None:
-        cmt_val = get_channel_template(ch_id, "comment")
-    cmt_lbl = "✅ Terisi" if cmt_val else "Kosong"
+        has_tmpl_cmt = any(get_channel_template(cid, "comment") for cid in targets)
+        cmt_lbl = "✅ Template" if has_tmpl_cmt else "Kosong"
+    else:
+        cmt_lbl = "✅ Terisi" if cmt_val else "Kosong"
+
+    ch_btn_lbl = f"📺 Target: {len(targets)} Channel" if len(targets) > 1 else f"📺 Channel: {ch_title[:18]}"
+    ch_cb = f"pick_chs|0|{msg_id}" if len(channels) > 1 else f"cycle_ch|0|{msg_id}"
 
     markup = InlineKeyboardMarkup()
     markup.row(
-        InlineKeyboardButton(f"📺 Channel: {ch_title[:18]}", callback_data=f"cycle_ch|0|{msg_id}"),
+        InlineKeyboardButton(ch_btn_lbl, callback_data=ch_cb),
     )
     markup.row(
         InlineKeyboardButton(f"🛠 Mode: {EDIT_MODE_MAP.get(edit_mode, 'Polos')}", callback_data=f"cycle_mode|0|{msg_id}"),
@@ -2023,26 +2122,40 @@ def build_upload_markup(session, msg_id):
 def get_upload_menu_text(session):
     owner_id = session.get("owner_id", ADMIN_ID)
     channels = get_accessible_channels(owner_id)
-    ch_id = session.get("channel_id")
-    ch_label = format_channel_label(channels[ch_id]) if ch_id in channels else "⚠️ Belum ada channel (/addchannel)"
+    targets = get_session_target_channels(session, channels)
+    ch_id = targets[0] if targets else ""
+    if not targets:
+        ch_line = "• Channel: `⚠️ Belum ada channel (/addchannel)`"
+    elif len(targets) == 1:
+        ch_line = f"• Channel: `{escape_md(format_channel_label(channels[ch_id]))}`"
+    else:
+        ch_names = ", ".join(escape_md(channels[cid]["title"]) for cid in targets)
+        ch_line = f"• Target ({len(targets)} Channel): `{ch_names}`"
+
     active_title = session.get("custom_title") or (session.get("seo_data") or {}).get("title") or session.get("title", "Video")
     edit_mode = EDIT_MODE_MAP.get(session.get("edit_mode", "raw"), "Polos")
     cat_id = session.get("category_id", "20")
     cat_name = CAT_MAP.get(cat_id, "Gaming")
     if cat_id == "20" and session.get("game_preset") == "hgi":
         cat_name += " • Higgs Games Island"
-    pl_lbl = session.get("playlist_title") or "Tidak dimasukkan"
+    pl_lbl = "Tidak tersedia (>1 channel)" if len(targets) > 1 else (session.get("playlist_title") or "Tidak dimasukkan")
     seo_info = "File SEO.txt terpasang" if session.get("seo_data") else (
-        "Template Channel" if (session.get("use_template_desc") and get_channel_template(ch_id, "desc")) else "Metadata Asli"
+        "Template Channel" if (session.get("use_template_desc") and any(get_channel_template(cid, "desc") for cid in targets)) else "Metadata Asli"
     )
     cmt_active = session.get("comment_text")
     if cmt_active is None:
-        cmt_active = get_channel_template(ch_id, "comment")
-    cmt_preview = f"`{escape_md(cmt_active[:45])}`" if cmt_active else "`Kosong`"
+        if len(targets) > 1:
+            cnt_cmt = sum(1 for cid in targets if get_channel_template(cid, "comment"))
+            cmt_preview = f"`Template ({cnt_cmt}/{len(targets)} channel)`" if cnt_cmt else "`Kosong`"
+        else:
+            cmt_val = get_channel_template(ch_id, "comment")
+            cmt_preview = f"`{escape_md(cmt_val[:45])}`" if cmt_val else "`Kosong`"
+    else:
+        cmt_preview = f"`{escape_md(cmt_active[:45])}`" if cmt_active else "`Kosong`"
 
     return (
         f"🚀 *Pengaturan Upload YouTube:*\n"
-        f"• Channel: `{escape_md(ch_label)}`\n"
+        f"{ch_line}\n"
         f"• Mode Edit: `{edit_mode}`\n"
         f"• Judul: `{escape_md(active_title[:75])}`\n"
         f"• SEO / Deskripsi: `{seo_info}`\n"
@@ -2194,17 +2307,19 @@ def run_in_queue(update_fn, task_fn, queue_label="Proses", chat_id=None):
 # PIPELINE RENDER + PREVIEW 1 FRAME -> KONFIRMASI -> UPLOAD YOUTUBE
 # ==============================================================================
 def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_status="private", publish_at_iso=None, jadwal_label=None):
-    session = user_sessions.get(msg_id)
+    with state_lock:
+        session = user_sessions.get(msg_id)
     if not session:
         bot.send_message(chat_id, "⚠️ Sesi kedaluwarsa, silakan kirim ulang link/video.")
         return
 
     owner_id = session.get("owner_id", ADMIN_ID)
     channels = get_accessible_channels(owner_id)
-    ch_id = session.get("channel_id")
-    if not ch_id or ch_id not in channels:
+    target_cids = get_session_target_channels(session, channels)
+    if not target_cids:
         bot.send_message(chat_id, "❌ Belum ada channel YouTube Anda yang terdaftar/disetujui. Gunakan `/addchannel`.", parse_mode="Markdown")
         return
+    ch_id = target_cids[0]
 
     title = session["title"]
     safe_title = clean_filename(title) or "youtube_upload"
@@ -2246,52 +2361,83 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
                 thumb_path = None
 
             edit_mode = session.get("edit_mode", "raw")
-            final_video = os.path.join(work_dir, "final_output.mp4")
-            adir = get_channel_assets_dir(ch_id)
-            set_queue_status(qid, f"Rendering FFmpeg ({edit_mode})")
-            update_status(f"🎬 Memproses video (`{EDIT_MODE_MAP.get(edit_mode)}`)...")
-            preview_ts = process_video_ffmpeg(src_video, final_video, edit_mode, adir)
-
+            render_cache = {}
+            target_jobs = []
             preview_jpg = os.path.join(work_dir, "preview.jpg")
-            extract_preview_frame(final_video, preview_ts, preview_jpg)
 
-            yt_title, yt_desc, yt_tags = sanitize_yt_metadata(session)
-            cmt_text = session.get("comment_text")
-            if cmt_text is None:
-                cmt_text = get_channel_template(ch_id, "comment")
-            cmt_text = render_template_vars(cmt_text, yt_title, ch_id)
+            for idx, cid in enumerate(target_cids):
+                sig = get_channel_assets_signature(cid, edit_mode)
+                if sig in render_cache:
+                    final_video = render_cache[sig]
+                else:
+                    final_video = os.path.join(work_dir, f"final_{len(render_cache)}.mp4")
+                    adir = get_channel_assets_dir(cid)
+                    render_label = f"Rendering FFmpeg ({edit_mode})"
+                    if len(target_cids) > 1:
+                        render_label += f" [{idx + 1}/{len(target_cids)}]"
+                    set_queue_status(qid, render_label)
+                    ch_short = escape_md(channels[cid]["title"])
+                    status_note = f"🎬 Memproses video untuk *{ch_short}* (`{EDIT_MODE_MAP.get(edit_mode)}`)..." if len(target_cids) > 1 else f"🎬 Memproses video (`{EDIT_MODE_MAP.get(edit_mode)}`)..."
+                    update_status(status_note)
+                    preview_ts = process_video_ffmpeg(src_video, final_video, edit_mode, adir)
+                    if not os.path.exists(preview_jpg):
+                        extract_preview_frame(final_video, preview_ts, preview_jpg)
+                    render_cache[sig] = final_video
 
+                yt_title, yt_desc, yt_tags = sanitize_yt_metadata(session, channel_id=cid)
+                cmt_text = session.get("comment_text")
+                if cmt_text is None:
+                    cmt_text = get_channel_template(cid, "comment")
+                cmt_text = render_template_vars(cmt_text, yt_title, cid)
+
+                target_jobs.append({
+                    "channel_id": cid,
+                    "channel_label": format_channel_label(channels[cid]),
+                    "final_video": final_video,
+                    "title": yt_title,
+                    "description": yt_desc,
+                    "tags": yt_tags,
+                    "comment_text": cmt_text,
+                })
+
+            primary = target_jobs[0]
             job_id = uuid.uuid4().hex[:8]
-            preview_jobs[job_id] = {
-                "created_at": time.time(),
-                "owner_id": owner_id,
-                "work_dir": work_dir,
-                "final_video": final_video,
-                "thumb_path": thumb_path,
-                "channel_id": ch_id,
-                "title": yt_title,
-                "description": yt_desc,
-                "tags": yt_tags,
-                "category_id": session.get("category_id", "20"),
-                "game_preset": session.get("game_preset", ""),
-                "playlist_id": session.get("playlist_id"),
-                "playlist_title": session.get("playlist_title"),
-                "comment_text": cmt_text,
-                "privacy_status": privacy_status,
-                "publish_at_iso": publish_at_iso,
-                "jadwal_label": jadwal_label,
-                "orig_bot_msg_id": bot_msg_id,
-                "source_dir_to_clean": session.get("source_dir"),
-            }
+            with state_lock:
+                preview_jobs[job_id] = {
+                    "created_at": time.time(),
+                    "owner_id": owner_id,
+                    "work_dir": work_dir,
+                    "final_video": primary["final_video"],
+                    "thumb_path": thumb_path,
+                    "channel_id": primary["channel_id"],
+                    "title": primary["title"],
+                    "description": primary["description"],
+                    "tags": primary["tags"],
+                    "category_id": session.get("category_id", "20"),
+                    "game_preset": session.get("game_preset", ""),
+                    "playlist_id": session.get("playlist_id") if len(target_jobs) == 1 else None,
+                    "playlist_title": session.get("playlist_title") if len(target_jobs) == 1 else None,
+                    "comment_text": primary["comment_text"],
+                    "target_jobs": target_jobs,
+                    "privacy_status": privacy_status,
+                    "publish_at_iso": publish_at_iso,
+                    "jadwal_label": jadwal_label,
+                    "orig_bot_msg_id": bot_msg_id,
+                    "source_dir_to_clean": session.get("source_dir"),
+                }
 
-            ch_label = format_channel_label(channels[ch_id])
             mode_info = f"📅 Jadwal: `{jadwal_label} {TZ_LABEL}`" if jadwal_label else f"👁️ Status: `{privacy_status.upper()}`"
-            size_str = format_size(os.path.getsize(final_video))
+            size_str = format_size(os.path.getsize(primary["final_video"]))
+            if len(target_jobs) == 1:
+                ch_block = f"📺 *Channel:* `{escape_md(primary['channel_label'])}`"
+            else:
+                ch_list = "\n".join(f"  • `{escape_md(t['channel_label'])}`" for t in target_jobs)
+                ch_block = f"📺 *Target ({len(target_jobs)} Channel):*\n{ch_list}"
             caption = (
                 f"🖼 *Preview 1 Frame (Tengah Video Utama)*\n\n"
-                f"📺 *Channel:* `{escape_md(ch_label)}`\n"
+                f"{ch_block}\n"
                 f"🎬 *Mode:* `{EDIT_MODE_MAP.get(edit_mode)}` ({size_str})\n"
-                f"📌 *Judul:* `{escape_md(yt_title)}`\n"
+                f"📌 *Judul:* `{escape_md(primary['title'])}`\n"
                 f"{mode_info}\n\n"
                 f"Periksa posisi overlay, lalu klik *✅ Lanjut Upload*."
             )
@@ -2315,7 +2461,8 @@ def start_prepare_and_preview(chat_id, bot_msg_id, is_photo, msg_id, privacy_sta
 
 
 def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
-    job_data = preview_jobs.pop(job_id, None)
+    with state_lock:
+        job_data = preview_jobs.pop(job_id, None)
     if not job_data:
         bot.send_message(chat_id, "⚠️ Job preview sudah kedaluwarsa.")
         return
@@ -2330,141 +2477,165 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
                 except Exception:
                     pass
 
+    def _upload_single_target(qid, target, idx, total):
+        cid = target["channel_id"]
+        ch_label = target.get("channel_label") or cid
+        video_path = target["final_video"]
+        total_size = os.path.getsize(video_path)
+        size_str = format_size(total_size)
+        prefix = f"[{idx}/{total}] *{escape_md(ch_label)}*\n" if total > 1 else ""
+        set_queue_status(qid, f"Upload YouTube ({idx}/{total})" if total > 1 else "Upload YouTube")
+
+        update_caption(f"{prefix}🚀 Menghubungkan ke YouTube API ({size_str})...")
+        youtube = get_youtube_service(cid)
+
+        status_body = {
+            "privacyStatus": "private" if job_data["publish_at_iso"] else job_data["privacy_status"],
+            "selfDeclaredMadeForKids": False,
+        }
+        if job_data["publish_at_iso"]:
+            status_body["publishAt"] = job_data["publish_at_iso"]
+
+        body = {
+            "snippet": {
+                "title": target["title"],
+                "description": target["description"],
+                "tags": target["tags"],
+                "categoryId": job_data["category_id"],
+            },
+            "status": status_body,
+        }
+
+        media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
+        request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
+        spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        response = None
+        start_up = time.time()
+        last_up = 0
+        spin_idx = 0
+
+        update_caption(f"{prefix}📤 Memulai unggahan ke YouTube...\n`[░░░░░░░░░░] 0.0%`\n📦 0 MB / {size_str}")
+
+        chunk_retries = 0
+        max_chunk_retries = 8
+        while response is None:
+            try:
+                status, response = request.next_chunk()
+                chunk_retries = 0
+            except Exception as chunk_err:
+                err_low = str(chunk_err).lower()
+                is_transient = isinstance(chunk_err, (OSError, TimeoutError)) or any(
+                    code in err_low for code in ("500", "502", "503", "504", "429", "connection", "timed out", "reset", "abort", "broken pipe", "eof")
+                )
+                if not is_transient or chunk_retries >= max_chunk_retries:
+                    raise
+                chunk_retries += 1
+                wait_s = min(2 ** chunk_retries, 30)
+                update_caption(f"{prefix}🔄 Koneksi terputus, menyambung ulang ({chunk_retries}/{max_chunk_retries}) dalam {wait_s}d...")
+                time.sleep(wait_s)
+                continue
+            if status:
+                now = time.time()
+                if now - last_up >= 2.5:
+                    last_up = now
+                    spin = spinners[spin_idx % len(spinners)]
+                    spin_idx += 1
+                    uploaded = status.resumable_progress
+                    pct = status.progress() * 100
+                    elapsed = max(now - start_up, 0.1)
+                    speed_bps = uploaded / elapsed
+                    eta_sec = (max(total_size - uploaded, 0) / speed_bps) if speed_bps > 0 else None
+                    update_caption(
+                        f"{prefix}📤 Mengunggah ke YouTube... {spin}\n"
+                        f"`[{make_bar(pct)}] {pct:.1f}%`\n"
+                        f"📦 {format_size(uploaded)} / {size_str}\n"
+                        f"⚡ {format_speed(speed_bps)} | ⏱ Sisa: {format_eta(eta_sec)}"
+                    )
+
+        new_video_id = response["id"]
+        record_quota_usage(cid, 1600)
+        new_video_url = f"https://youtu.be/{new_video_id}"
+        studio_url = f"https://studio.youtube.com/video/{new_video_id}/edit"
+
+        thumb_note = ""
+        thumb_path = job_data.get("thumb_path")
+        if thumb_path and os.path.exists(thumb_path):
+            update_caption(f"{prefix}🖼️ Memasang Thumbnail HD 16:9...")
+            try:
+                youtube.thumbnails().set(
+                    videoId=new_video_id,
+                    media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
+                ).execute()
+                record_quota_usage(cid, 50)
+                thumb_note = "\n🖼️ Thumbnail HD 16:9 terpasang"
+            except Exception as te:
+                thumb_note = f"\n⚠️ Thumbnail gagal (`{str(te)[:60]}`)"
+
+        pl_note = ""
+        if total == 1 and job_data.get("playlist_id"):
+            try:
+                youtube.playlistItems().insert(
+                    part="snippet",
+                    body={
+                        "snippet": {
+                            "playlistId": job_data["playlist_id"],
+                            "resourceId": {"kind": "youtube#video", "videoId": new_video_id},
+                        }
+                    },
+                ).execute()
+                record_quota_usage(cid, 50)
+                pl_note = f"\n🎙 Masuk ke: `{escape_md(job_data.get('playlist_title') or 'Playlist')}`"
+            except Exception as pe:
+                pl_note = f"\n⚠️ Gagal masuk Playlist (`{str(pe)[:60]}`)"
+
+        cmt_note = ""
+        cmt_text = (target.get("comment_text") or "").strip()
+        if cmt_text:
+            if job_data["publish_at_iso"]:
+                add_pending_comment(
+                    cid,
+                    new_video_id,
+                    cmt_text,
+                    job_data["publish_at_iso"],
+                    chat_id,
+                    target["title"],
+                )
+                cmt_note = f"\n💬 Komentar ditahan & otomatis diposting saat tayang (`{job_data['jadwal_label']} {TZ_LABEL}`)"
+            elif job_data["privacy_status"] == "private":
+                cmt_note = "\n💬 _Auto-komen dilewati (video Privat tanpa jadwal)._"
+            else:
+                try:
+                    post_youtube_comment(cid, new_video_id, cmt_text)
+                    cmt_note = "\n💬 Komentar otomatis terkirim _(tinggal Pin di Studio)_"
+                except Exception as ce:
+                    cmt_note = f"\n⚠️ Gagal kirim komentar (`{str(ce)[:60]}`)"
+
+        return {
+            "ok": True,
+            "channel_id": cid,
+            "channel_label": ch_label,
+            "video_id": new_video_id,
+            "video_url": new_video_url,
+            "studio_url": studio_url,
+            "thumb_note": thumb_note,
+            "pl_note": pl_note,
+            "cmt_note": cmt_note,
+        }
+
     def upload_job(qid):
         work_dir = job_data["work_dir"]
         try:
-            video_path = job_data["final_video"]
-            total_size = os.path.getsize(video_path)
-            size_str = format_size(total_size)
-            set_queue_status(qid, "Upload YouTube")
-
-            update_caption(f"🚀 Menghubungkan ke YouTube API ({size_str})...")
-            youtube = get_youtube_service(job_data["channel_id"])
-
-            status_body = {
-                "privacyStatus": "private" if job_data["publish_at_iso"] else job_data["privacy_status"],
-                "selfDeclaredMadeForKids": False,
-            }
-            if job_data["publish_at_iso"]:
-                status_body["publishAt"] = job_data["publish_at_iso"]
-
-            body = {
-                "snippet": {
-                    "title": job_data["title"],
-                    "description": job_data["description"],
-                    "tags": job_data["tags"],
-                    "categoryId": job_data["category_id"],
-                },
-                "status": status_body,
-            }
-
-            media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
-            request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-
-            spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            response = None
-            start_up = time.time()
-            last_up = 0
-            spin_idx = 0
-
-            update_caption(f"📤 Memulai unggahan ke YouTube...\n`[░░░░░░░░░░] 0.0%`\n📦 0 MB / {size_str}")
-
-            chunk_retries = 0
-            max_chunk_retries = 8
-            while response is None:
-                try:
-                    status, response = request.next_chunk()
-                    chunk_retries = 0
-                except Exception as chunk_err:
-                    err_low = str(chunk_err).lower()
-                    is_transient = isinstance(chunk_err, (OSError, TimeoutError)) or any(
-                        code in err_low for code in ("500", "502", "503", "504", "429", "connection", "timed out", "reset", "abort", "broken pipe", "eof")
-                    )
-                    if not is_transient or chunk_retries >= max_chunk_retries:
-                        raise
-                    chunk_retries += 1
-                    wait_s = min(2 ** chunk_retries, 30)
-                    update_caption(f"🔄 Koneksi terputus, menyambung ulang ({chunk_retries}/{max_chunk_retries}) dalam {wait_s}d...")
-                    time.sleep(wait_s)
-                    continue
-                if status:
-                    now = time.time()
-                    if now - last_up >= 2.5:
-                        last_up = now
-                        spin = spinners[spin_idx % len(spinners)]
-                        spin_idx += 1
-                        uploaded = status.resumable_progress
-                        pct = status.progress() * 100
-                        elapsed = max(now - start_up, 0.1)
-                        speed_bps = uploaded / elapsed
-                        eta_sec = (max(total_size - uploaded, 0) / speed_bps) if speed_bps > 0 else None
-                        update_caption(
-                            f"📤 Mengunggah ke YouTube... {spin}\n"
-                            f"`[{make_bar(pct)}] {pct:.1f}%`\n"
-                            f"📦 {format_size(uploaded)} / {size_str}\n"
-                            f"⚡ {format_speed(speed_bps)} | ⏱ Sisa: {format_eta(eta_sec)}"
-                        )
-
-            new_video_id = response["id"]
-            record_quota_usage(job_data["channel_id"], 1600)
-            new_video_url = f"https://youtu.be/{new_video_id}"
-            studio_url = f"https://studio.youtube.com/video/{new_video_id}/edit"
-
-            # Pasang thumbnail 16:9 jika tersedia
-            thumb_note = ""
-            thumb_path = job_data.get("thumb_path")
-            if thumb_path and os.path.exists(thumb_path):
-                update_caption("🖼️ Memasang Thumbnail HD 16:9...")
-                try:
-                    youtube.thumbnails().set(
-                        videoId=new_video_id,
-                        media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
-                    ).execute()
-                    record_quota_usage(job_data["channel_id"], 50)
-                    thumb_note = "\n🖼️ Thumbnail HD 16:9 terpasang"
-                except Exception as te:
-                    thumb_note = f"\n⚠️ Thumbnail gagal (`{str(te)[:60]}`)"
-
-            # Masukkan ke Podcast / Playlist jika dipilih
-            pl_note = ""
-            if job_data.get("playlist_id"):
-                try:
-                    youtube.playlistItems().insert(
-                        part="snippet",
-                        body={
-                            "snippet": {
-                                "playlistId": job_data["playlist_id"],
-                                "resourceId": {"kind": "youtube#video", "videoId": new_video_id},
-                            }
-                        },
-                    ).execute()
-                    record_quota_usage(job_data["channel_id"], 50)
-                    pl_note = f"\n🎙 Masuk ke: `{escape_md(job_data.get('playlist_title') or 'Playlist')}`"
-                except Exception as pe:
-                    pl_note = f"\n⚠️ Gagal masuk Playlist (`{str(pe)[:60]}`)"
-
-            # Kirim Auto-Komen (langsung untuk Publik/Unlisted, tahan & jadwalkan untuk Terjadwal)
-            cmt_note = ""
-            cmt_text = (job_data.get("comment_text") or "").strip()
-            if cmt_text:
-                if job_data["publish_at_iso"]:
-                    add_pending_comment(
-                        job_data["channel_id"],
-                        new_video_id,
-                        cmt_text,
-                        job_data["publish_at_iso"],
-                        chat_id,
-                        job_data["title"],
-                    )
-                    cmt_note = f"\n💬 Komentar ditahan & otomatis diposting saat tayang (`{job_data['jadwal_label']} {TZ_LABEL}`)"
-                elif job_data["privacy_status"] == "private":
-                    cmt_note = "\n💬 _Auto-komen dilewati (video Privat tanpa jadwal)._"
-                else:
-                    try:
-                        post_youtube_comment(job_data["channel_id"], new_video_id, cmt_text)
-                        cmt_note = "\n💬 Komentar otomatis terkirim _(tinggal Pin di Studio)_"
-                    except Exception as ce:
-                        cmt_note = f"\n⚠️ Gagal kirim komentar (`{str(ce)[:60]}`)"
+            targets = job_data.get("target_jobs") or [{
+                "channel_id": job_data["channel_id"],
+                "channel_label": job_data["channel_id"],
+                "final_video": job_data["final_video"],
+                "title": job_data["title"],
+                "description": job_data["description"],
+                "tags": job_data["tags"],
+                "comment_text": job_data.get("comment_text", ""),
+            }]
+            total = len(targets)
 
             game_hint = (
                 "\n🎮 _Tap tombol YouTube Studio untuk menautkan kartu game Higgs Games Island._"
@@ -2474,20 +2645,71 @@ def execute_final_youtube_upload(chat_id, preview_msg_id, job_id):
                 f"📅 Jadwal: `{job_data['jadwal_label']} {TZ_LABEL}`"
                 if job_data["jadwal_label"] else f"👁️ Status: `{job_data['privacy_status'].upper()}`"
             )
-            final_caption = (
-                f"🎬 *{escape_md(job_data['title'])}*\n\n"
-                f"✅ *Berhasil Diunggah ke YouTube!*\n"
-                f"{mode_info}{thumb_note}{pl_note}{cmt_note}{game_hint}"
-            )
+
+            if total == 1:
+                res = _upload_single_target(qid, targets[0], 1, 1)
+                final_caption = (
+                    f"🎬 *{escape_md(targets[0]['title'])}*\n\n"
+                    f"✅ *Berhasil Diunggah ke YouTube!*\n"
+                    f"{mode_info}{res['thumb_note']}{res['pl_note']}{res['cmt_note']}{game_hint}"
+                )
+                done_markup = InlineKeyboardMarkup()
+                done_markup.row(
+                    InlineKeyboardButton("▶️ Buka Video", url=res["video_url"]),
+                    InlineKeyboardButton("🛠 YouTube Studio", url=res["studio_url"]),
+                )
+                done_markup.row(
+                    InlineKeyboardButton("💬 Tulis Komentar", callback_data=f"quick_cmt|{res['video_id']}|{res['channel_id']}"),
+                )
+                bot.edit_message_caption(final_caption, chat_id, preview_msg_id, parse_mode="Markdown", reply_markup=done_markup)
+                return
+
+            results = []
+            for idx, target in enumerate(targets, start=1):
+                try:
+                    results.append(_upload_single_target(qid, target, idx, total))
+                except Exception as ch_err:
+                    results.append({
+                        "ok": False,
+                        "channel_id": target["channel_id"],
+                        "channel_label": target.get("channel_label") or target["channel_id"],
+                        "error": safe_err(ch_err, 160),
+                    })
+
+            ok_list = [r for r in results if r["ok"]]
+            lines = [
+                f"🎬 *{escape_md(job_data['title'])}*",
+                "",
+                f"📊 *Hasil Upload Multi-Channel ({len(ok_list)}/{total} Berhasil):*",
+                mode_info,
+            ]
             done_markup = InlineKeyboardMarkup()
-            done_markup.row(
-                InlineKeyboardButton("▶️ Buka Video", url=new_video_url),
-                InlineKeyboardButton("🛠 YouTube Studio", url=studio_url),
+            for r in results:
+                lbl = escape_md(r["channel_label"])
+                if r["ok"]:
+                    extras = " | ".join(
+                        part.strip()
+                        for part in (r["thumb_note"], r["cmt_note"])
+                        if part.strip()
+                    )
+                    extra_line = f"\n  {extras}" if extras else ""
+                    lines.append(f"\n✅ *{lbl}*\n  🔗 {r['video_url']}{extra_line}")
+                    if len(done_markup.keyboard) < 8:
+                        done_markup.row(
+                            InlineKeyboardButton(f"▶️ {r['channel_label'][:18]}", url=r["video_url"]),
+                            InlineKeyboardButton("🛠 Studio", url=r["studio_url"]),
+                        )
+                else:
+                    lines.append(f"\n❌ *{lbl}*\n  `{r['error']}`")
+            if ok_list and game_hint:
+                lines.append(game_hint)
+            bot.edit_message_caption(
+                "\n".join(lines),
+                chat_id,
+                preview_msg_id,
+                parse_mode="Markdown",
+                reply_markup=done_markup if ok_list else None,
             )
-            done_markup.row(
-                InlineKeyboardButton("💬 Tulis Komentar", callback_data=f"quick_cmt|{new_video_id}|{job_data['channel_id']}"),
-            )
-            bot.edit_message_caption(final_caption, chat_id, preview_msg_id, parse_mode="Markdown", reply_markup=done_markup)
 
         except Exception as e:
             update_caption(f"❌ Gagal upload ke YouTube:\n`{safe_err(e, 300)}`")
@@ -2632,10 +2854,6 @@ def render_proxy_channel_detail(cid):
         )
     mk.row(InlineKeyboardButton("⬅️ Kembali ke Menu Proxy", callback_data="px_ref|0|0"))
     return txt, mk
-
-
-def _format_oauth_limit(max_ch):
-    return f"{max_ch} ch" if max_ch and max_ch > 0 else "∞"
 
 
 def render_oauth_menu():
@@ -3655,9 +3873,10 @@ def cmd_reset(message):
         if item.startswith(("dl_", "raw_", "pod_")):
             shutil.rmtree(os.path.join(BASE_DIR, item), ignore_errors=True)
             deleted += 1
-    user_sessions.clear()
-    pending_input.clear()
-    preview_jobs.clear()
+    with state_lock:
+        user_sessions.clear()
+        pending_input.clear()
+        preview_jobs.clear()
     extra = ""
     if reset_all:
         bot_config["desc_template"] = ""
@@ -4005,15 +4224,23 @@ def handle_media(message):
                 "category_id": bot_config.get("default_category", "20"),
                 "game_preset": "hgi" if bot_config.get("default_category", "20") == "20" else "",
                 "channel_id": def_ch,
+                "target_channels": [def_ch] if def_ch else [],
                 "edit_mode": "full",
                 "owner_id": message.from_user.id,
             }
             user_sessions[msg_id] = session_data
-            bot.edit_message_text(
-                f"🎬 *{escape_md(title_guess)}*\n\n{get_upload_menu_text(session_data)}",
-                chat_id, wait.message_id, parse_mode="Markdown",
-                reply_markup=build_upload_markup(session_data, msg_id),
-            )
+            if len(channels) > 1:
+                bot.edit_message_text(
+                    f"🎬 *{escape_md(title_guess)}*\n\n{get_channel_picker_text(session_data)}",
+                    chat_id, wait.message_id, parse_mode="Markdown",
+                    reply_markup=build_channel_picker_markup(session_data, msg_id),
+                )
+            else:
+                bot.edit_message_text(
+                    f"🎬 *{escape_md(title_guess)}*\n\n{get_upload_menu_text(session_data)}",
+                    chat_id, wait.message_id, parse_mode="Markdown",
+                    reply_markup=build_upload_markup(session_data, msg_id),
+                )
         except Exception as e:
             shutil.rmtree(src_dir, ignore_errors=True)
             bot.edit_message_text(f"❌ Gagal menerima video: `{escape_md(str(e)[:250])}`", chat_id, wait.message_id, parse_mode="Markdown")
@@ -4091,6 +4318,7 @@ def _process_single_youtube_link(message, url, msg_id):
             "category_id": bot_config.get("default_category", "20"),
             "game_preset": "hgi" if bot_config.get("default_category", "20") == "20" else "",
             "channel_id": def_ch,
+            "target_channels": [def_ch] if def_ch else [],
             "edit_mode": "raw",
             "thumb_url": thumb_url,
             "res_map": res_map,
@@ -4633,7 +4861,8 @@ def handle_callback(call):
             safe_delete(chat_id, st.get("prompt_msg_id") if st else bot_msg_id)
             bot.answer_callback_query(call.id, "Jadwal dibatalkan")
             return
-        job = preview_jobs.get(param)
+        with state_lock:
+            job = preview_jobs.get(param)
         if not job:
             bot.answer_callback_query(call.id, "⚠️ Job preview sudah kedaluwarsa.")
             return
@@ -4659,7 +4888,8 @@ def handle_callback(call):
             execute_final_youtube_upload(chat_id, bot_msg_id, param)
             return
         if action == "canc_up":
-            j = preview_jobs.pop(param, None)
+            with state_lock:
+                j = preview_jobs.pop(param, None)
             if j:
                 shutil.rmtree(j["work_dir"], ignore_errors=True)
                 if j.get("source_dir_to_clean"):
@@ -5203,7 +5433,8 @@ def handle_callback(call):
         bot.answer_callback_query(call.id, "⛔ Tidak ada akses.")
         return
 
-    session = user_sessions.get(msg_id)
+    with state_lock:
+        session = user_sessions.get(msg_id)
     if not session:
         bot.answer_callback_query(call.id, "⚠️ Sesi kedaluwarsa, kirim ulang link/video.")
         return
@@ -5215,7 +5446,7 @@ def handle_callback(call):
     title = session["title"]
     has_upload = can_auto_upload(uid)
 
-    upload_only = {"menu_main", "menu_up", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "edit_comment", "up_now", "up_sched", "sched_q"}
+    upload_only = {"menu_main", "menu_up", "pick_chs", "tog_ch", "tog_all", "ch_done", "cycle_ch", "cycle_mode", "cycle_cat", "pick_pl", "set_pl", "seo_menu", "edit_title", "edit_comment", "up_now", "up_sched", "sched_q"}
     if action in upload_only and not has_upload:
         bot.answer_callback_query(call.id, "⛔ Fitur Auto Upload belum di-ACC Admin.")
         return
@@ -5231,7 +5462,76 @@ def handle_callback(call):
         return
 
     if action == "menu_up":
-        bot.answer_callback_query(call.id, "🚀 Menu Upload")
+        acc_ch = get_accessible_channels(uid)
+        if len(acc_ch) > 1:
+            bot.answer_callback_query(call.id, "📺 Pilih channel tujuan")
+            edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+        else:
+            bot.answer_callback_query(call.id, "🚀 Menu Upload")
+            edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_upload_menu_text(session), build_upload_markup(session, msg_id))
+        return
+
+    if action == "pick_chs":
+        bot.answer_callback_query(call.id, "📺 Pilih channel tujuan")
+        edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+        return
+
+    if action == "tog_ch":
+        acc_ch = get_accessible_channels(uid)
+        cids = session.get("picker_cids") or list(acc_ch.keys())
+        try:
+            idx = int(param)
+            cid = cids[idx]
+        except (ValueError, IndexError):
+            bot.answer_callback_query(call.id, "⚠️ Daftar channel berubah, silakan muat ulang.")
+            edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+            return
+        if cid not in acc_ch:
+            bot.answer_callback_query(call.id, "⚠️ Channel tidak tersedia.")
+            edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+            return
+        selected = get_session_target_channels(session, acc_ch)
+        if cid in selected:
+            if len(selected) <= 1:
+                bot.answer_callback_query(call.id, "Minimal 1 channel harus dipilih.", show_alert=False)
+                return
+            selected = [c for c in selected if c != cid]
+            toast = f"⬜ {acc_ch[cid]['title']}"
+        else:
+            selected = [c for c in cids if c in set(selected) or c == cid]
+            toast = f"✅ {acc_ch[cid]['title']}"
+        session["target_channels"] = selected
+        session["channel_id"] = selected[0]
+        session["use_template_desc"] = any(bool(get_channel_template(c, "desc")) for c in selected)
+        session["playlist_id"] = None
+        session["playlist_title"] = None
+        bot.answer_callback_query(call.id, toast[:60])
+        edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+        return
+
+    if action == "tog_all":
+        acc_ch = get_accessible_channels(uid)
+        cids = list(acc_ch.keys())
+        if not cids:
+            bot.answer_callback_query(call.id, "⚠️ Belum ada channel.")
+            return
+        selected = get_session_target_channels(session, acc_ch)
+        if len(selected) == len(cids):
+            session["target_channels"] = [selected[0]]
+            toast = "🧹 Sisakan 1 channel"
+        else:
+            session["target_channels"] = cids
+            toast = f"☑️ Semua {len(cids)} channel dipilih"
+        session["channel_id"] = session["target_channels"][0]
+        session["use_template_desc"] = any(bool(get_channel_template(c, "desc")) for c in session["target_channels"])
+        session["playlist_id"] = None
+        session["playlist_title"] = None
+        bot.answer_callback_query(call.id, toast)
+        edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_channel_picker_text(session), build_channel_picker_markup(session, msg_id))
+        return
+
+    if action == "ch_done":
+        bot.answer_callback_query(call.id, "🚀 Pengaturan Upload")
         edit_bot_message(chat_id, bot_msg_id, is_photo, title, get_upload_menu_text(session), build_upload_markup(session, msg_id))
         return
 
@@ -5242,6 +5542,8 @@ def handle_callback(call):
             curr = session.get("channel_id")
             nxt = cids[(cids.index(curr) + 1) % len(cids)] if curr in cids else cids[0]
             session["channel_id"] = nxt
+            session["target_channels"] = [nxt]
+            session["use_template_desc"] = bool(get_channel_template(nxt, "desc"))
             session["playlist_id"] = None
             session["playlist_title"] = None
             bot.answer_callback_query(call.id, f"📺 {acc_ch[nxt]['title']}")
@@ -5278,6 +5580,11 @@ def handle_callback(call):
         return
 
     if action == "pick_pl":
+        acc_ch = get_accessible_channels(uid)
+        targets = get_session_target_channels(session, acc_ch)
+        if len(targets) > 1:
+            bot.answer_callback_query(call.id, "Podcast/Playlist hanya tersedia jika memilih 1 channel.", show_alert=True)
+            return
         bot.answer_callback_query(call.id, "Memuat Podcast/Playlist...")
         try:
             pls = list_channel_playlists(session["channel_id"])
@@ -5411,15 +5718,16 @@ def handle_callback(call):
                     hh, mm = int(param[6:8]), int(param[8:10])
                     dt_local = (now_l + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
                 else:  # next19 / smart slot
-                    ch_id = session.get("channel_id")
                     channels = get_accessible_channels(uid)
+                    targets = get_session_target_channels(session, channels)
                     busy_times = []
-                    if ch_id and ch_id in channels:
-                        try:
-                            for sv in fetch_scheduled_videos(ch_id, channels[ch_id]):
-                                busy_times.append(sv["publish_local"])
-                        except Exception:
-                            pass
+                    for tc_id in targets:
+                        if tc_id in channels:
+                            try:
+                                for sv in fetch_scheduled_videos(tc_id, channels[tc_id]):
+                                    busy_times.append(sv["publish_local"])
+                            except Exception:
+                                pass
                     slots_cfg = bot_config.get("schedule_slots") or ["12:00", "19:00"]
                     slot_hm = []
                     for s in slots_cfg:
@@ -5562,9 +5870,14 @@ def handle_callback(call):
         run_in_queue(lambda t: update_status(t, False), download_job, queue_label=f"DL {title[:20]}", chat_id=chat_id)
 
 
-cleanup_orphan_dirs()
-setup_bot_commands()
-threading.Thread(target=comment_scheduler_loop, daemon=True).start()
-api_label = f"Local Bot API ({LOCAL_BOT_API_URL})" if USE_LOCAL_BOT_API else "Telegram Official API"
-print(f"🚀 Bot YouTube Downloader & Auto-Uploader aktif... [{api_label}]")
-bot.infinity_polling(timeout=60, long_polling_timeout=60)
+def main():
+    cleanup_orphan_dirs()
+    setup_bot_commands()
+    threading.Thread(target=comment_scheduler_loop, daemon=True).start()
+    api_label = f"Local Bot API ({LOCAL_BOT_API_URL})" if USE_LOCAL_BOT_API else "Telegram Official API"
+    print(f"🚀 Bot YouTube Downloader & Auto-Uploader aktif... [{api_label}]")
+    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+
+
+if __name__ == "__main__":
+    main()
